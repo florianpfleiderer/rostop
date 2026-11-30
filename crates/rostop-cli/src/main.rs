@@ -17,6 +17,10 @@ struct Cli {
     #[arg(long)]
     demo: bool,
 
+    /// Measure incoming traffic on every topic. Only the selected topic is decoded.
+    #[arg(long)]
+    all_topics: bool,
+
     /// ROS domain to inspect (0-232). Overrides ROS_DOMAIN_ID.
     #[arg(long, value_name = "ID")]
     domain: Option<DomainId>,
@@ -37,7 +41,8 @@ fn main() -> Result<()> {
     }
     let domain = resolve_domain(cli.domain, std::env::var("ROS_DOMAIN_ID").ok().as_deref())?;
     let backend: Box<dyn RosBackend> = pick_backend(cli.demo, domain)?;
-    let app = App::new(backend);
+    let mut app = App::new(backend);
+    app.all_topics = cli.all_topics;
     run(app)
 }
 

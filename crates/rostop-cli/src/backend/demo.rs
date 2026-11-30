@@ -28,6 +28,7 @@ pub struct DemoBackend {
     start: Instant,
     topics: Vec<DemoTopic>,
     announced: bool,
+    paused: bool,
 }
 
 impl DemoBackend {
@@ -36,6 +37,7 @@ impl DemoBackend {
             start: Instant::now(),
             topics: default_topics(),
             announced: false,
+            paused: false,
         }
     }
 }
@@ -47,6 +49,16 @@ impl Default for DemoBackend {
 }
 
 impl RosBackend for DemoBackend {
+    fn observe(&mut self, _: Option<&str>, _: bool, paused: bool) {
+        if self.paused && !paused {
+            let now = self.start.elapsed();
+            for topic in &mut self.topics {
+                topic.next_emit = now;
+            }
+        }
+        self.paused = paused;
+    }
+
     fn label(&self) -> &'static str {
         "demo"
     }
@@ -77,19 +89,25 @@ impl RosBackend for DemoBackend {
             }
             self.announced = true;
         }
+        if self.paused {
+            return out;
+        }
         let deadline = Instant::now() + budget;
         loop {
             let now = self.start.elapsed();
             // Emit any topics whose next_emit time has arrived.
             let mut emitted_any = false;
             for t in self.topics.iter_mut() {
+                if now.saturating_sub(t.next_emit) > Duration::from_secs(1) {
+                    t.next_emit = now;
+                }
                 while t.next_emit <= now {
                     let value = build_value(t);
                     out.push(BackendEvent::Sample {
                         name: t.name.into(),
                         bytes: t.bytes_per_msg,
                         value,
-                        at: Instant::now(),
+                        at: self.start + t.next_emit,
                     });
                     t.seq = t.seq.wrapping_add(1);
                     let period_s = 1.0 / t.rate_hz;
@@ -352,6 +370,23 @@ fn default_topics() -> Vec<DemoTopic> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paused_demo_discovers_topics_and_skips_missed_emissions() {
+        let mut backend = DemoBackend::new();
+        backend.observe(None, false, true);
+        let events = backend.poll(Duration::ZERO);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, BackendEvent::Topic { .. })));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, BackendEvent::Sample { .. })));
+        backend.start -= Duration::from_secs(3600);
+        let resume = backend.start.elapsed();
+        backend.observe(None, false, false);
+        assert!(backend.topics.iter().all(|topic| topic.next_emit >= resume));
+    }
 
     #[test]
     fn announces_topics_on_first_poll() {

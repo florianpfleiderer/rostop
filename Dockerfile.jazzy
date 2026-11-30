@@ -1,4 +1,4 @@
-FROM ros:jazzy-ros-base AS base
+FROM ros:jazzy-ros-base@sha256:5147d3ae250ce754afd399f6bfec15b33dd4e473ca357e30432a3182031bfad6 AS base
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_HOME=/opt/cargo \
@@ -20,7 +20,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
       --component rustfmt --component clippy
 
 # cargo-deb produces the .deb release artifact (`just package-jazzy`).
-RUN cargo install cargo-deb --locked --version ^2
+RUN cargo install cargo-deb --locked --version =2.12.1
 
 ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 

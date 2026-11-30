@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 
 /// Rolling per-topic statistics over a sliding nanosecond window.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TopicStats {
     window_ns: u64,
     samples: VecDeque<Sample>,
@@ -46,6 +46,17 @@ impl TopicStats {
                 break;
             }
         }
+    }
+
+    /// Merge arrivals collected since the previous UI poll, retaining their event times.
+    pub fn append(&mut self, batch: Self) {
+        for sample in batch.samples {
+            self.record(sample.t_ns, sample.bytes);
+        }
+    }
+
+    pub fn last_sample_ns(&self) -> Option<u64> {
+        self.samples.back().map(|s| s.t_ns)
     }
 
     /// Number of samples retained in memory. Bounded by the rolling window.

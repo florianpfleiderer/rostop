@@ -13,12 +13,12 @@ jobs:
       matrix:
         include:
           - distro: humble
-            image: ros:humble-ros-base
+            image: ros:humble-ros-base@sha256:a18afd4a42ad603579d03b9012385dfeaf2e848423f0a6c41699766e7849c86c
             # Humble defaults to Fast DDS — no extra rmw package needed.
             extra_ros_pkgs: ""
             rmw: rmw_fastrtps_cpp
           - distro: jazzy
-            image: ros:jazzy-ros-base
+            image: ros:jazzy-ros-base@sha256:5147d3ae250ce754afd399f6bfec15b33dd4e473ca357e30432a3182031bfad6
             extra_ros_pkgs: "ros-jazzy-rmw-cyclonedds-cpp"
             rmw: rmw_cyclonedds_cpp
     runs-on: ubuntu-latest

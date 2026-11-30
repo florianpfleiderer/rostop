@@ -44,7 +44,9 @@ pub fn build_rows(
             publishers: e.publishers,
             subscribers: e.subscribers,
             idle_secs: e
-                .first_seen_ns
+                .stats
+                .last_sample_ns()
+                .or(e.first_seen_ns)
                 .map(|t| now_ns.saturating_sub(t) / 1_000_000_000)
                 .unwrap_or(0),
         })

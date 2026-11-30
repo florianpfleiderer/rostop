@@ -4,18 +4,13 @@
 //! still build and run `cargo test --workspace` against `rostop-core` and the
 //! demo backend.
 //!
-//! Architecture: a single OS thread owns the `r2r::Node` and a
-//! `futures::executor::LocalPool`. It loops over `node.spin_once` +
-//! `pool.run_until_stalled`, polling the ROS graph on a 500 ms cadence and
-//! forwarding events to the UI thread over an `std::sync::mpsc` channel.
-//! Wire bytes come from `subscribe_raw` (accurate Hz/BW). Each sample is
-//! decoded for field inspection via `r2r::WrappedNativeMsgUntyped` —
-//! deserialising the CDR payload into a `serde_json::Value` that is then
-//! mapped to [`DynamicValue`]. On decode failure (e.g. type-support not
-//! available) we fall back to `DynamicValue::Bytes(len)`.
+//! The worker replaces pending graph snapshots and records every raw delivery in
+//! the rolling measurement window. The UI drains timestamped measurement batches
+//! and one optional decoded preview per observed topic.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,325 +24,430 @@ use rostop_core::endpoint::{
     ReliabilityKind,
 };
 use rostop_core::message::DynamicValue;
+use rostop_core::stats::TopicStats;
 
 use crate::backend::{BackendEvent, RosBackend};
 use crate::domain::{resolve_domain, DomainId, DomainProbeResult, ProbeConfig};
 
 const GRAPH_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const SPIN_TICK: Duration = Duration::from_millis(50);
-const SAMPLE_QUEUE_CAPACITY: usize = 4096;
-const MAX_SAMPLES_PER_POLL: usize = 1024;
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
 
-/// rostop's own ROS node name.
-const SELF_NODE_NAME: &str = "rostop";
+#[derive(Default, Clone)]
+struct Interest {
+    selected: Option<String>,
+    all: bool,
+    paused: bool,
+}
+
+struct Ingress {
+    stats: TopicStats,
+    sequence: u64,
+    drops: u64,
+    preview: Option<(Instant, DynamicValue)>,
+    dirty: bool,
+    decode_failed: bool,
+}
+
+impl Default for Ingress {
+    fn default() -> Self {
+        Self {
+            stats: TopicStats::new(1_000_000_000),
+            sequence: 0,
+            drops: 0,
+            preview: None,
+            dirty: true,
+            decode_failed: false,
+        }
+    }
+}
+
+impl Ingress {
+    fn record(&mut self, ns: u64, bytes: usize) {
+        self.stats.record(ns, bytes as u32);
+        self.sequence += 1;
+        self.dirty = true;
+    }
+
+    fn preview(&mut self, at: Instant, value: DynamicValue, failed: bool) {
+        if self.preview.replace((at, value)).is_some() {
+            self.drops += 1;
+        }
+        self.decode_failed = failed;
+        self.dirty = true;
+    }
+
+    fn drain(&mut self, name: &str) -> Option<BackendEvent> {
+        if !std::mem::take(&mut self.dirty) {
+            return None;
+        }
+        Some(BackendEvent::Measurement {
+            name: name.into(),
+            stats: std::mem::replace(&mut self.stats, TopicStats::new(1_000_000_000)),
+            sequence: self.sequence,
+            drops: self.drops,
+            preview: self.preview.take(),
+            decode_failed: self.decode_failed,
+        })
+    }
+}
+
+type Meter = Arc<Mutex<Ingress>>;
+
+struct GraphTopic {
+    type_name: String,
+    endpoints: rostop_core::endpoint::EndpointSets,
+    status: String,
+    meter: Option<Meter>,
+}
+
+#[derive(Default)]
+struct Exchange {
+    interest: Interest,
+    graph: Option<HashMap<String, GraphTopic>>,
+    error: Option<String>,
+}
 
 pub struct LiveBackend {
     domain_id: DomainId,
-    control_rx: Receiver<BackendEvent>,
-    sample_rx: Receiver<BackendEvent>,
+    start: Instant,
+    exchange: Arc<Mutex<Exchange>>,
+    topics: HashMap<String, GraphTopic>,
     shutdown_tx: Sender<()>,
     spin_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl LiveBackend {
     pub fn new() -> anyhow::Result<Self> {
-        let domain_id = resolve_domain(None, std::env::var("ROS_DOMAIN_ID").ok().as_deref())?;
-        Self::new_for_domain(domain_id)
+        let domain = resolve_domain(None, std::env::var("ROS_DOMAIN_ID").ok().as_deref())?;
+        Self::new_for_domain(domain)
     }
 
     pub fn new_for_domain(domain_id: DomainId) -> anyhow::Result<Self> {
         std::env::set_var("ROS_DOMAIN_ID", domain_id.to_string());
-        let (control_tx, control_rx) = mpsc::channel::<BackendEvent>();
-        let (sample_tx, sample_rx) = mpsc::sync_channel::<BackendEvent>(SAMPLE_QUEUE_CAPACITY);
-        let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
-        let (init_tx, init_rx) = mpsc::sync_channel::<anyhow::Result<()>>(1);
-
+        let start = Instant::now();
+        let exchange = Arc::new(Mutex::new(Exchange::default()));
+        let worker_exchange = exchange.clone();
+        let (shutdown_tx, shutdown_rx) = mpsc::channel();
+        let (init_tx, init_rx) = mpsc::sync_channel(1);
         let spin_thread = thread::Builder::new()
             .name("rostop-live-spin".into())
             .spawn(move || {
-                spin_loop(control_tx, sample_tx, shutdown_rx, init_tx);
-            })
-            .context("failed to spawn rostop-live-spin thread")?;
-
-        match init_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                domain_id,
-                control_rx,
-                sample_rx,
-                shutdown_tx,
-                spin_thread: Some(spin_thread),
-            }),
-            Ok(Err(e)) => {
-                let _ = spin_thread.join();
-                Err(e)
-            }
-            Err(_) => Err(anyhow::anyhow!(
-                "spin thread exited before reporting init status"
-            )),
-        }
+                // r2r exposes subscription GIDs through graph queries. A unique node
+                // identity lets us resolve this observer's endpoints on shared hosts.
+                use std::hash::BuildHasher;
+                let name = format!(
+                    "rostop_{:x}",
+                    std::collections::hash_map::RandomState::new().hash_one(start)
+                );
+                let node = r2r::Context::create().and_then(|ctx| r2r::Node::create(ctx, &name, ""));
+                match node {
+                    Ok(node) => {
+                        let _ = init_tx.send(Ok(()));
+                        spin_loop(node, &name, start, worker_exchange, shutdown_rx);
+                    }
+                    Err(error) => {
+                        let _ = init_tx.send(Err(error));
+                    }
+                }
+            })?;
+        init_rx.recv()?.context("initializing ROS observer")?;
+        Ok(Self {
+            domain_id,
+            start,
+            exchange,
+            topics: HashMap::new(),
+            shutdown_tx,
+            spin_thread: Some(spin_thread),
+        })
     }
 }
 
 impl Drop for LiveBackend {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(());
-        if let Some(handle) = self.spin_thread.take() {
-            let _ = handle.join();
+        if let Some(worker) = self.spin_thread.take() {
+            let _ = worker.join();
         }
     }
 }
 
 impl RosBackend for LiveBackend {
-    fn poll(&mut self, budget: Duration) -> Vec<BackendEvent> {
-        let mut out = Vec::new();
-        // Control-plane graph events are low-volume and must never be dropped.
-        while let Ok(ev) = self.control_rx.try_recv() {
-            out.push(ev);
-        }
-
-        // Sample traffic can exceed the UI's render rate. Its channel is
-        // bounded and each poll has a drain budget so a firehose cannot grow
-        // memory without bound or starve terminal input/rendering.
-        for _ in 0..MAX_SAMPLES_PER_POLL {
-            match self.sample_rx.try_recv() {
-                Ok(ev) => out.push(ev),
-                Err(_) => break,
-            }
-        }
-
-        if out.is_empty() && !budget.is_zero() {
-            if let Ok(ev) = self.control_rx.recv_timeout(budget) {
-                out.push(ev);
-            }
-        }
-        out
+    fn observe(&mut self, selected: Option<&str>, all: bool, paused: bool) {
+        self.exchange.lock().unwrap().interest = Interest {
+            selected: selected.map(String::from),
+            all,
+            paused,
+        };
     }
-
+    fn epoch(&self) -> Option<Instant> {
+        Some(self.start)
+    }
     fn label(&self) -> &'static str {
         "live"
     }
-
     fn domain_id(&self) -> Option<DomainId> {
         Some(self.domain_id)
+    }
+
+    fn poll(&mut self, budget: Duration) -> Vec<BackendEvent> {
+        let mut events = Vec::new();
+        let (graph, error) = {
+            let mut shared = self.exchange.lock().unwrap();
+            (shared.graph.take(), shared.error.take())
+        };
+        if graph.is_some() && error.is_none() {
+            events.push(BackendEvent::Health(None));
+        }
+        if let Some(graph) = graph {
+            for (name, old) in &self.topics {
+                if graph
+                    .get(name)
+                    .is_none_or(|new| new.type_name != old.type_name)
+                {
+                    events.push(BackendEvent::TopicRemoved(name.clone()));
+                }
+            }
+            for (name, topic) in &graph {
+                if self
+                    .topics
+                    .get(name)
+                    .is_none_or(|old| old.type_name != topic.type_name)
+                {
+                    events.push(BackendEvent::Topic {
+                        name: name.clone(),
+                        type_name: topic.type_name.clone(),
+                        publishers: 0,
+                        subscribers: 0,
+                    });
+                }
+                let (publishers, subscribers) = &topic.endpoints;
+                events.push(BackendEvent::Endpoints {
+                    topic: name.clone(),
+                    publishers: publishers.clone(),
+                    subscribers: subscribers.clone(),
+                });
+                events.push(BackendEvent::Observation {
+                    name: name.clone(),
+                    status: topic.status.clone(),
+                    measured: topic.meter.is_some(),
+                });
+            }
+            self.topics = graph;
+        }
+        for (name, topic) in &self.topics {
+            if let Some(meter) = &topic.meter {
+                events.extend(meter.lock().unwrap().drain(name));
+            }
+        }
+        if let Some(error) = error {
+            events.push(BackendEvent::Health(Some(error)));
+        }
+        if self.spin_thread.as_ref().is_some_and(|t| t.is_finished()) {
+            events.push(BackendEvent::Health(Some("ROS worker stopped".into())));
+        }
+        if events.is_empty() && !budget.is_zero() {
+            thread::sleep(budget.min(SPIN_TICK));
+        }
+        events
+    }
+}
+
+struct Subscription {
+    type_name: String,
+    qos: QosSnapshot,
+    meter: Option<Meter>,
+    cancel: Option<futures::channel::oneshot::Sender<()>>,
+    retry_at: Instant,
+    retry_delay: Duration,
+    error: String,
+}
+
+fn endpoint(info: r2r::TopicEndpointInfo) -> EndpointInfo {
+    EndpointInfo {
+        node_name: info.node_name,
+        node_namespace: info.node_namespace,
+        topic_type: info.topic_type,
+        endpoint_gid: info.endpoint_gid.to_vec(),
+        qos: qos_from_r2r(info.qos_profile),
     }
 }
 
 fn spin_loop(
-    control_tx: Sender<BackendEvent>,
-    sample_tx: mpsc::SyncSender<BackendEvent>,
-    shutdown_rx: Receiver<()>,
-    init_tx: mpsc::SyncSender<anyhow::Result<()>>,
+    mut node: r2r::Node,
+    own_name: &str,
+    start: Instant,
+    shared: Arc<Mutex<Exchange>>,
+    shutdown: Receiver<()>,
 ) {
-    let ctx = match r2r::Context::create().context("r2r::Context::create failed") {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = init_tx.send(Err(e));
-            return;
-        }
-    };
-    let mut node =
-        match r2r::Node::create(ctx, SELF_NODE_NAME, "").context("r2r::Node::create failed") {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = init_tx.send(Err(e));
-                return;
-            }
-        };
-
     let mut pool = LocalPool::new();
     let spawner = pool.spawner();
-    let mut known: HashMap<String, KnownTopic> = HashMap::new();
-    let mut last_poll = Instant::now()
-        .checked_sub(GRAPH_POLL_INTERVAL)
-        .unwrap_or_else(Instant::now);
-
-    // Always start. Previous releases ran a 2 s probe and refused to open
-    // when foreign publishers were seen with zero decoded samples; that
-    // misfired on idle systems (e.g. only `/rosout` from the daemon) and
-    // was unhelpful even when correct — the user wanted a topic viewer,
-    // not a diagnostics gate.
-    let _ = init_tx.send(Ok(()));
-
-    loop {
-        if shutdown_rx.try_recv().is_ok() {
-            break;
-        }
-
-        if last_poll.elapsed() >= GRAPH_POLL_INTERVAL {
-            last_poll = Instant::now();
-            if let Ok(nt) = node.get_topic_names_and_types() {
-                let current: std::collections::HashSet<String> = nt.keys().cloned().collect();
-
-                for (name, types) in &nt {
-                    let Some(ty) = types.first() else { continue };
-                    let pubs_info = node
-                        .get_publishers_info_by_topic(name, false)
-                        .unwrap_or_default();
-                    let publishers = pubs_info.len() as u32;
-                    // Map inline: r2r 0.9.5 does not re-export TopicEndpointInfo
-                    // (it lives in a private `nodes` module) so we cannot name
-                    // it as a function parameter. The public fields are still
-                    // reachable through type inference here.
-                    //
-                    // GID is a fixed-size array whose bound r2r's bindgen
-                    // copies from the active rcl headers — 24 bytes on Humble,
-                    // 16 on Jazzy. We store the raw bytes verbatim so the size
-                    // doesn't matter to the renderer.
-                    // r2r 0.9.5 keeps the `nodes` module private so
-                    // TopicEndpointInfo isn't nameable from outside the crate.
-                    // We can still read its public fields through type
-                    // inference, so the mapping stays as an inline closure
-                    // applied to both the publisher and subscriber lists.
-                    let map_endpoint = |info: r2r::TopicEndpointInfo| -> EndpointInfo {
-                        EndpointInfo {
-                            node_name: info.node_name,
-                            node_namespace: info.node_namespace,
-                            topic_type: info.topic_type,
-                            endpoint_gid: info.endpoint_gid.to_vec(),
-                            qos: qos_from_r2r(info.qos_profile),
-                        }
-                    };
-                    // Derive a subscription QoS that matches the discovered
-                    // publishers. Reading `qos_profile` off each TopicEndpointInfo
-                    // requires inferring its private type — same constraint as
-                    // map_endpoint above — so we collect the QoS profiles into a
-                    // local Vec (r2r::QosProfile *is* nameable) before consuming
-                    // pubs_info into publisher_infos.
-                    let publisher_qos: Vec<r2r::QosProfile> =
-                        pubs_info.iter().map(|p| p.qos_profile.clone()).collect();
-                    let publisher_infos: Vec<EndpointInfo> =
-                        pubs_info.into_iter().map(map_endpoint).collect();
-
-                    let subs_info = node
-                        .get_subscriptions_info_by_topic(name, false)
-                        .unwrap_or_default();
-                    let subscribers = subs_info.len() as u32;
-                    let subscriber_infos: Vec<EndpointInfo> =
-                        subs_info.into_iter().map(map_endpoint).collect();
-
-                    let _ = control_tx.send(BackendEvent::Endpoints {
-                        topic: name.clone(),
-                        publishers: Some(publisher_infos),
-                        subscribers: Some(subscriber_infos),
-                    });
-
-                    if known
-                        .get(name)
-                        .is_some_and(|known_topic| known_topic.type_name == *ty)
-                    {
-                        continue;
-                    }
-
-                    if let Some(previous) = known.remove(name) {
-                        if let Some(cancel) = previous.cancel {
-                            let _ = cancel.send(());
-                        }
-                        let _ = control_tx.send(BackendEvent::TopicRemoved(name.clone()));
-                    }
-
-                    let _ = control_tx.send(BackendEvent::Topic {
-                        name: name.clone(),
-                        type_name: ty.clone(),
-                        publishers,
-                        subscribers,
-                    });
-
-                    // Per-topic sample forwarder. subscribe_raw for accurate
-                    // wire-byte counts; decode via WrappedNativeMsgUntyped.
-                    //
-                    // QoS: a Reliable/Volatile default subscriber will never
-                    // match a BestEffort publisher. When the discovery layer
-                    // already gave us per-publisher QoS, derive a compatible
-                    // profile from it; otherwise fall back to the default
-                    // (which is what main shipped, and is fine for the
-                    // Reliable+Volatile publishers that make up most graphs).
-                    let sub_qos = if publisher_qos.is_empty() {
-                        r2r::QosProfile::default()
-                    } else {
-                        derive_compatible_qos(&publisher_qos)
-                    };
-                    if let Ok(stream) = node.subscribe_raw(name, ty, sub_qos) {
-                        let (cancel_tx, cancel_rx) = futures::channel::oneshot::channel();
-                        known.insert(
-                            name.clone(),
-                            KnownTopic {
-                                type_name: ty.clone(),
-                                cancel: Some(cancel_tx),
-                            },
-                        );
-                        let name_owned = name.clone();
-                        let ty_owned = ty.clone();
-                        let control_tx = control_tx.clone();
-                        let sample_tx = sample_tx.clone();
-                        let _ = spawner.spawn_local(async move {
-                            let mut stream = stream.fuse();
-                            let mut cancel_rx = cancel_rx.fuse();
-                            let mut decoder =
-                                r2r::WrappedNativeMsgUntyped::new_from(&ty_owned).ok();
-                            let mut emitted_decode_failure = false;
-                            loop {
-                                let bytes = futures::select! {
-                                    sample = stream.next() => match sample {
-                                        Some(bytes) => bytes,
-                                        None => break,
-                                    },
-                                    _ = cancel_rx => break,
-                                };
-                                let (value, decode_failed) =
-                                    decode_sample(decoder.as_mut(), &bytes);
-                                if decode_failed && !emitted_decode_failure {
-                                    emitted_decode_failure = true;
-                                    let _ = control_tx.send(BackendEvent::DecodeFailure {
-                                        topic: name_owned.clone(),
-                                        type_name: ty_owned.clone(),
+    let mut subscriptions: HashMap<String, Subscription> = HashMap::new();
+    let mut next_poll = start;
+    while shutdown.try_recv().is_err() {
+        if Instant::now() >= next_poll {
+            next_poll = Instant::now() + GRAPH_POLL_INTERVAL;
+            match node.get_topic_names_and_types() {
+                Err(e) => shared.lock().unwrap().error = Some(format!("Graph unavailable: {e}")),
+                Ok(names) => {
+                    let interest = shared.lock().unwrap().interest.clone();
+                    let mut graph = HashMap::new();
+                    for (name, mut types) in names {
+                        types.sort();
+                        types.dedup();
+                        let pubs = node.get_publishers_info_by_topic(&name, false).ok();
+                        let subs =
+                            node.get_subscriptions_info_by_topic(&name, false)
+                                .ok()
+                                .map(|list| {
+                                    let own: HashSet<_> = list
+                                        .iter()
+                                        .filter(|s| {
+                                            s.node_name == own_name && s.node_namespace == "/"
+                                        })
+                                        .map(|s| s.endpoint_gid)
+                                        .collect();
+                                    list.into_iter()
+                                        .filter(|s| !own.contains(&s.endpoint_gid))
+                                        .map(endpoint)
+                                        .collect()
+                                });
+                        let wanted = interest.all || interest.selected.as_ref() == Some(&name);
+                        let mut status = "not measured".to_string();
+                        if types.len() != 1 {
+                            status = format!("ambiguous types: {}", types.join(", "));
+                            subscriptions.remove(&name);
+                        } else if wanted {
+                            let profiles: Vec<_> = pubs
+                                .iter()
+                                .flatten()
+                                .map(|p| p.qos_profile.clone())
+                                .collect();
+                            let qos = if profiles.is_empty() {
+                                r2r::QosProfile::default()
+                            } else {
+                                derive_compatible_qos(&profiles)
+                            };
+                            let fingerprint = qos_from_r2r(qos.clone());
+                            let replace = subscriptions.get(&name).is_none_or(|s| {
+                                s.type_name != types[0]
+                                    || (pubs.is_some() && s.qos != fingerprint)
+                                    || (s.meter.is_none() && Instant::now() >= s.retry_at)
+                                    || s.cancel.as_ref().is_some_and(|c| c.is_canceled())
+                            });
+                            if replace {
+                                let retry_delay = subscriptions
+                                    .remove(&name)
+                                    .filter(|s| {
+                                        s.meter.is_none()
+                                            && s.type_name == types[0]
+                                            && s.qos == fingerprint
+                                    })
+                                    .map_or(GRAPH_POLL_INTERVAL, |s| {
+                                        (s.retry_delay * 2).min(Duration::from_secs(8))
                                     });
+                                let mut sub = Subscription {
+                                    type_name: types[0].clone(),
+                                    qos: fingerprint,
+                                    meter: None,
+                                    cancel: None,
+                                    retry_at: Instant::now() + retry_delay,
+                                    retry_delay,
+                                    error: String::new(),
+                                };
+                                match node.subscribe_raw(&name, &types[0], qos) {
+                                    Ok(stream) => {
+                                        let (cancel, stopped) =
+                                            futures::channel::oneshot::channel();
+                                        let meter = Meter::default();
+                                        let task = collect(
+                                            stream,
+                                            stopped,
+                                            meter.clone(),
+                                            shared.clone(),
+                                            name.clone(),
+                                            types[0].clone(),
+                                            start,
+                                        );
+                                        spawner.spawn_local(task).expect("live executor is active");
+                                        sub.meter = Some(meter);
+                                        sub.cancel = Some(cancel);
+                                    }
+                                    Err(e) => sub.error = format!("subscription error: {e}"),
                                 }
-                                match sample_tx.try_send(BackendEvent::Sample {
-                                    name: name_owned.clone(),
-                                    bytes: bytes.len() as u32,
-                                    value,
-                                    at: Instant::now(),
-                                }) {
-                                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
-                                    Err(mpsc::TrySendError::Disconnected(_)) => break,
-                                }
+                                subscriptions.insert(name.clone(), sub);
                             }
-                        });
-                    } else {
-                        known.insert(
-                            name.clone(),
-                            KnownTopic {
-                                type_name: ty.clone(),
-                                cancel: None,
+                            status = subscriptions[&name].error.clone();
+                        } else {
+                            subscriptions.remove(&name);
+                        }
+                        let meter = subscriptions.get(&name).and_then(|s| s.meter.clone());
+                        graph.insert(
+                            name,
+                            GraphTopic {
+                                type_name: types.join(" | "),
+                                meter,
+                                status,
+                                endpoints: (
+                                    pubs.map(|v| v.into_iter().map(endpoint).collect()),
+                                    subs,
+                                ),
                             },
                         );
                     }
-                }
-
-                let gone: Vec<String> = known
-                    .keys()
-                    .filter(|k| !current.contains(*k))
-                    .cloned()
-                    .collect();
-                for name in gone {
-                    if let Some(previous) = known.remove(&name) {
-                        if let Some(cancel) = previous.cancel {
-                            let _ = cancel.send(());
-                        }
-                    }
-                    let _ = control_tx.send(BackendEvent::TopicRemoved(name));
+                    subscriptions.retain(|name, _| graph.contains_key(name));
+                    let mut exchange = shared.lock().unwrap();
+                    exchange.graph = Some(graph);
+                    exchange.error = None;
                 }
             }
         }
-
         node.spin_once(SPIN_TICK);
         pool.run_until_stalled();
     }
 }
 
-struct KnownTopic {
-    type_name: String,
-    cancel: Option<futures::channel::oneshot::Sender<()>>,
+async fn collect(
+    stream: impl futures::Stream<Item = Vec<u8>> + Unpin,
+    stopped: futures::channel::oneshot::Receiver<()>,
+    meter: Meter,
+    shared: Arc<Mutex<Exchange>>,
+    name: String,
+    ty: String,
+    start: Instant,
+) {
+    let mut stream = stream.fuse();
+    let mut stopped = stopped.fuse();
+    let mut decoder = None;
+    let mut next_preview = start;
+    loop {
+        let bytes = futures::select_biased! {
+            _ = stopped => break,
+            bytes = stream.next() => match bytes { Some(bytes) => bytes, None => break },
+        };
+        let at = Instant::now();
+        let inspect = {
+            let guard = shared.lock().unwrap();
+            if guard.interest.paused {
+                continue;
+            }
+            guard.interest.selected.as_ref() == Some(&name)
+        };
+        meter
+            .lock()
+            .unwrap()
+            .record(at.duration_since(start).as_nanos() as u64, bytes.len());
+        if inspect && at >= next_preview {
+            next_preview = at + PREVIEW_INTERVAL;
+            let decoder =
+                decoder.get_or_insert_with(|| r2r::WrappedNativeMsgUntyped::new_from(&ty).ok());
+            let (value, failed) = decode_sample(decoder.as_mut(), &bytes);
+            meter
+                .lock()
+                .unwrap()
+                .preview(at, value, failed || decoder.is_none());
+        }
+    }
 }
 
 pub fn probe_domain(domain_id: DomainId, config: ProbeConfig) -> anyhow::Result<DomainProbeResult> {
@@ -733,6 +833,33 @@ mod tests {
     }
 
     #[test]
+    fn slow_consumer_retains_rates_and_counts_overwritten_previews() {
+        let start = Instant::now();
+        let mut meter = Ingress::default();
+        for index in 0..100 {
+            meter.record(index * 10_000_000, 32);
+            if index % 10 == 0 {
+                meter.preview(start, DynamicValue::Bytes(32), false);
+            }
+        }
+        let Some(BackendEvent::Measurement {
+            stats,
+            drops,
+            sequence,
+            preview,
+            ..
+        }) = meter.drain("/test")
+        else {
+            panic!("missing measurement");
+        };
+        assert_eq!(stats.hz(1_000_000_000), 100.0);
+        assert_eq!(stats.bps(1_000_000_000), 3200.0);
+        assert_eq!((sequence, drops), (100, 9));
+        assert!(preview.is_some());
+        assert!(meter.drain("/test").is_none());
+    }
+
+    #[test]
     fn new_succeeds_and_label_is_live() {
         let backend = LiveBackend::new().expect("LiveBackend::new should succeed");
         assert_eq!(backend.label(), "live");
@@ -781,12 +908,32 @@ mod tests {
         );
         let mut backend = LiveBackend::new().expect("LiveBackend new");
         let deadline = Instant::now() + Duration::from_secs(10);
-        let saw_sample = poll_until(&mut backend, deadline, |ev| {
-            matches!(
-                ev,
-                BackendEvent::Sample { name, bytes, .. }
-                    if name == "/rostop_test_samples" && *bytes > 0
+        let discovered = poll_until(&mut backend, deadline, |ev| {
+            matches!(ev,
+                BackendEvent::Observation { name, measured: false, .. } if name == "/rostop_test_samples"
             )
+        });
+        assert!(
+            discovered,
+            "default mode should discover the publisher before measuring it"
+        );
+        backend.observe(Some("/rostop_test_samples"), false, false);
+        let mut saw_bytes = false;
+        let mut saw_preview = false;
+        let saw_sample = poll_until(&mut backend, deadline, |ev| {
+            if let BackendEvent::Measurement {
+                name,
+                stats,
+                preview,
+                ..
+            } = ev
+            {
+                if name == "/rostop_test_samples" {
+                    saw_bytes |= stats.last_sample_ns().is_some_and(|at| stats.bps(at) > 0.0);
+                    saw_preview |= preview.is_some();
+                }
+            }
+            saw_bytes && saw_preview
         });
         assert!(
             saw_sample,

@@ -78,10 +78,15 @@ pub struct TopicActivity {
 }
 
 pub struct App {
+    pub all_topics: bool,
+    pub backend_health: Option<String>,
+    pub observation: HashMap<String, (String, bool)>,
+    pub preview_drops: HashMap<String, u64>,
     pub backend: Box<dyn RosBackend>,
     pub registry: TopicRegistry,
     pub start: Instant,
     pub selected: usize,
+    selected_name: Option<String>,
     pub sort_key: SortKey,
     pub sort_order: SortOrder,
     pub paused: bool,
@@ -149,11 +154,17 @@ impl App {
     }
 
     pub fn new(backend: Box<dyn RosBackend>) -> Self {
+        let start = backend.epoch().unwrap_or_else(Instant::now);
         Self {
+            all_topics: false,
+            backend_health: None,
+            observation: HashMap::new(),
+            preview_drops: HashMap::new(),
             backend,
             registry: TopicRegistry::new(),
-            start: Instant::now(),
+            start,
             selected: 0,
+            selected_name: None,
             sort_key: SortKey::Name,
             sort_order: SortOrder::Ascending,
             paused: false,
@@ -270,7 +281,63 @@ impl App {
                     self.registry.set_endpoints(&name, publishers, subscribers);
                     self.registry.mark_seen(&name, elapsed_ns);
                 }
+                BackendEvent::Health(message) => self.backend_health = message,
+                BackendEvent::Observation {
+                    name,
+                    status,
+                    measured,
+                } => {
+                    if !measured {
+                        self.topic_activity.remove(&name);
+                        self.last_message.remove(&name);
+                        self.hz_sparks.remove(&name);
+                        self.bw_sparks.remove(&name);
+                        self.preview_drops.remove(&name);
+                        if let Some(entry) = self.registry.get_mut(&name) {
+                            entry.stats = rostop_core::stats::TopicStats::new(1_000_000_000);
+                        }
+                    }
+                    self.observation.insert(name, (status, measured));
+                }
+                BackendEvent::Measurement {
+                    name,
+                    stats,
+                    sequence,
+                    drops,
+                    preview,
+                    decode_failed,
+                } => {
+                    if self.paused {
+                        continue;
+                    }
+                    if let Some(entry) = self.registry.get_mut(&name) {
+                        if let Some(last_sample_ns) = stats.last_sample_ns() {
+                            self.topic_activity.insert(
+                                name.clone(),
+                                TopicActivity {
+                                    last_sample_ns,
+                                    sequence,
+                                },
+                            );
+                        }
+                        entry.stats.append(stats);
+                    }
+                    self.preview_drops.insert(name.clone(), drops);
+                    if let Some((at, value)) = preview {
+                        self.capture_scope_sample(&name, &value, at);
+                        self.last_message.insert(name.clone(), value);
+                    }
+                    if decode_failed {
+                        self.notice = Some(format!("Decode unavailable: {name}"));
+                    }
+                }
                 BackendEvent::TopicRemoved(name) => {
+                    if self.selected_name.as_ref() == Some(&name) {
+                        self.fullscreen = false;
+                        self.focus = Focus::Topics;
+                    }
+                    self.observation.remove(&name);
+                    self.preview_drops.remove(&name);
                     self.registry.remove(&name);
                     self.last_message.remove(&name);
                     self.hz_sparks.remove(&name);
@@ -290,8 +357,20 @@ impl App {
                     value,
                     at,
                 } => {
+                    if self.paused {
+                        continue;
+                    }
+                    let elapsed_ns = at.saturating_duration_since(self.start).as_nanos() as u64;
+                    let elapsed_ns = self
+                        .topic_activity
+                        .get(&name)
+                        .map_or(elapsed_ns, |a| a.last_sample_ns.max(elapsed_ns));
                     self.registry.record(&name, elapsed_ns, bytes);
-                    self.capture_scope_sample(&name, &value, at);
+                    self.capture_scope_sample(
+                        &name,
+                        &value,
+                        self.start + Duration::from_nanos(elapsed_ns),
+                    );
                     let activity = self.topic_activity.entry(name.clone()).or_default();
                     activity.last_sample_ns = elapsed_ns;
                     activity.sequence = activity.sequence.wrapping_add(1);
@@ -358,13 +437,28 @@ impl App {
         }
     }
 
-    fn move_selection(&mut self, delta: i32, max: usize) {
+    fn resolve_selection(&mut self, rows: &[ui::rows::TopicTableRow]) {
+        if let Some(name) = &self.selected_name {
+            if let Some(index) = rows.iter().position(|row| &row.name == name) {
+                self.selected = index;
+                return;
+            }
+            self.fullscreen = false;
+            self.focus = Focus::Topics;
+        }
+        self.selected = self.selected.min(rows.len().saturating_sub(1));
+        self.selected_name = rows.get(self.selected).map(|row| row.name.clone());
+    }
+
+    fn move_selection(&mut self, delta: i32, rows: &[ui::rows::TopicTableRow]) {
+        let max = rows.len();
         if max == 0 {
             self.selected = 0;
             return;
         }
         let new = (self.selected as i32 + delta).rem_euclid(max as i32);
         self.selected = new as usize;
+        self.selected_name = Some(rows[self.selected].name.clone());
     }
 
     fn cycle_sort(&mut self) {
@@ -551,28 +645,26 @@ pub fn padded_bounds(min: f64, max: f64) -> (f64, f64) {
 }
 
 pub fn run(mut app: App) -> Result<()> {
+    enable_raw_mode()?;
+    let _guard = TerminalGuard;
     let mut terminal = setup_terminal()?;
-    let res = event_loop(&mut terminal, &mut app);
-    restore_terminal(&mut terminal)?;
-    res
+    event_loop(&mut terminal, &mut app)
 }
 
 fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> Result<()> {
     let tick = Duration::from_millis(50);
     loop {
         app.poll_domain_scan();
-        if !app.paused {
-            let events = app.backend.poll(Duration::from_millis(0));
-            app.ingest(events);
-        }
+        app.backend
+            .observe(app.selected_name.as_deref(), app.all_topics, app.paused);
+        let events = app.backend.poll(Duration::ZERO);
+        app.ingest(events);
         app.tick_sparklines();
 
         let elapsed_ns = app.elapsed_ns();
         let rows = ui::rows::build_rows(&app.registry, app.sort_key, app.sort_order, elapsed_ns);
-        if app.selected >= rows.len() {
-            app.selected = rows.len().saturating_sub(1);
-        }
-        let selected_topic = rows.get(app.selected).map(|r| r.name.clone());
+        app.resolve_selection(&rows);
+        let selected_topic = app.selected_name.clone();
         app.sync_inspector_for_topic(selected_topic.as_deref());
         // Clamp the inspector cursor in case the underlying level shrank
         // (e.g. an array got shorter between frames).
@@ -608,11 +700,11 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
                         (KeyCode::Esc, _) | (KeyCode::Char('g'), _) => {
                             app.leave_node_graph();
                         }
-                        (KeyCode::Char('f'), _) => {
+                        (KeyCode::Char('f'), _) if app.node_graph_topic == app.selected_name => {
                             app.leave_node_graph();
                             app.fullscreen = true;
                         }
-                        (KeyCode::Char('w'), _) => {
+                        (KeyCode::Char('w'), _) if app.node_graph_topic == app.selected_name => {
                             if let Some(topic) = app.node_graph_topic.clone() {
                                 app.leave_node_graph();
                                 app.fullscreen = true;
@@ -689,10 +781,10 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
                     (KeyCode::Char('c'), KeyModifiers::CONTROL, _) => break,
                     // Topic-pane navigation.
                     (KeyCode::Char('j'), _, Focus::Topics) | (KeyCode::Down, _, Focus::Topics) => {
-                        app.move_selection(1, rows.len());
+                        app.move_selection(1, &rows);
                     }
                     (KeyCode::Char('k'), _, Focus::Topics) | (KeyCode::Up, _, Focus::Topics) => {
-                        app.move_selection(-1, rows.len());
+                        app.move_selection(-1, &rows);
                     }
                     // From the topics pane, `l`/`→` moves focus down into
                     // the inspector pane; `f` enters focus mode (a
@@ -755,18 +847,19 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
 }
 
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
-    enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     Ok(Terminal::new(backend)?)
 }
 
-fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    Ok(())
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    }
 }
 
 #[cfg(test)]
@@ -837,6 +930,52 @@ mod tests {
         let entry = app.registry.get("/parameter_events").unwrap();
         assert_eq!(entry.publishers, 0);
         assert_eq!(entry.subscribers, 0);
+    }
+
+    #[test]
+    fn delayed_batches_preserve_window_jitter_and_last_arrival() {
+        for batched in [true, false] {
+            let mut app = App::new(Box::new(DemoBackend::new()));
+            app.ingest(vec![empty_topic_event("/a")]);
+            let samples: Vec<_> = [0, 900, 1000, 1300]
+                .into_iter()
+                .map(|ms| BackendEvent::Sample {
+                    name: "/a".into(),
+                    bytes: 42,
+                    value: DynamicValue::Bytes(42),
+                    at: app.start + Duration::from_millis(ms),
+                })
+                .collect();
+            if batched {
+                app.ingest(samples);
+            } else {
+                for sample in samples {
+                    app.ingest(vec![sample]);
+                }
+            }
+            let stats = &app.registry.get("/a").unwrap().stats;
+            assert_eq!(stats.hz(1_500_000_000), 3.0);
+            assert_eq!(stats.bps(1_500_000_000), 126.0);
+            assert_eq!(stats.jitter_ms(1_500_000_000), 100.0);
+            assert_eq!(stats.last_sample_ns(), Some(1_300_000_000));
+        }
+    }
+
+    #[test]
+    fn selection_survives_reordering_and_leaves_focus_on_removal() {
+        let mut app = App::new(Box::new(DemoBackend::new()));
+        app.ingest(vec![empty_topic_event("/a"), empty_topic_event("/b")]);
+        let mut rows = ui::rows::build_rows(&app.registry, SortKey::Name, SortOrder::Ascending, 0);
+        app.resolve_selection(&rows);
+        app.move_selection(1, &rows);
+        app.fullscreen = true;
+        rows.reverse();
+        app.resolve_selection(&rows);
+        assert_eq!(rows[app.selected].name, "/b");
+        rows.remove(0);
+        app.resolve_selection(&rows);
+        assert!(!app.fullscreen);
+        assert_eq!(rows[app.selected].name, "/a");
     }
 
     #[test]

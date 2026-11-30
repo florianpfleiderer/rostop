@@ -78,6 +78,9 @@ pub struct TopicActivity {
 }
 
 pub struct App {
+    pub all_topics: bool,
+    pub observation: HashMap<String, (String, bool)>,
+    pub preview_drops: HashMap<String, u64>,
     pub backend: Box<dyn RosBackend>,
     pub registry: TopicRegistry,
     pub start: Instant,
@@ -150,10 +153,14 @@ impl App {
     }
 
     pub fn new(backend: Box<dyn RosBackend>) -> Self {
+        let start = backend.epoch().unwrap_or_else(Instant::now);
         Self {
+            all_topics: false,
+            observation: HashMap::new(),
+            preview_drops: HashMap::new(),
             backend,
             registry: TopicRegistry::new(),
-            start: Instant::now(),
+            start,
             selected: 0,
             selected_name: None,
             sort_key: SortKey::Name,
@@ -272,7 +279,59 @@ impl App {
                     self.registry.set_endpoints(&name, publishers, subscribers);
                     self.registry.mark_seen(&name, elapsed_ns);
                 }
+                BackendEvent::Health(message) => self.notice = Some(message),
+                BackendEvent::Observation {
+                    name,
+                    status,
+                    measured,
+                } => {
+                    if !measured {
+                        self.topic_activity.remove(&name);
+                        self.last_message.remove(&name);
+                        self.hz_sparks.remove(&name);
+                        self.bw_sparks.remove(&name);
+                        self.preview_drops.remove(&name);
+                        if let Some(entry) = self.registry.get_mut(&name) {
+                            entry.stats = rostop_core::stats::TopicStats::new(1_000_000_000);
+                        }
+                    }
+                    self.observation.insert(name, (status, measured));
+                }
+                BackendEvent::Measurement {
+                    name,
+                    stats,
+                    sequence,
+                    drops,
+                    preview,
+                    decode_failed,
+                } => {
+                    if self.paused {
+                        continue;
+                    }
+                    if let Some(entry) = self.registry.get_mut(&name) {
+                        if let Some(last_sample_ns) = stats.last_sample_ns() {
+                            self.topic_activity.insert(
+                                name.clone(),
+                                TopicActivity {
+                                    last_sample_ns,
+                                    sequence,
+                                },
+                            );
+                        }
+                        entry.stats.append(stats);
+                    }
+                    self.preview_drops.insert(name.clone(), drops);
+                    if let Some((at, value)) = preview {
+                        self.capture_scope_sample(&name, &value, at);
+                        self.last_message.insert(name.clone(), value);
+                    }
+                    if decode_failed {
+                        self.notice = Some(format!("Decode unavailable: {name}"));
+                    }
+                }
                 BackendEvent::TopicRemoved(name) => {
+                    self.observation.remove(&name);
+                    self.preview_drops.remove(&name);
                     self.registry.remove(&name);
                     self.last_message.remove(&name);
                     self.hz_sparks.remove(&name);
@@ -590,6 +649,8 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
     let tick = Duration::from_millis(50);
     loop {
         app.poll_domain_scan();
+        app.backend
+            .observe(app.selected_name.as_deref(), app.all_topics, app.paused);
         let events = app.backend.poll(Duration::ZERO);
         app.ingest(events);
         app.tick_sparklines();

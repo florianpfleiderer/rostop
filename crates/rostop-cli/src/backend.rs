@@ -18,6 +18,20 @@ use crate::domain::DomainId;
 /// Events flowing from the backend into the application state.
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
+    Health(String),
+    Observation {
+        name: String,
+        status: String,
+        measured: bool,
+    },
+    Measurement {
+        name: String,
+        stats: rostop_core::stats::TopicStats,
+        sequence: u64,
+        drops: u64,
+        preview: Option<(Instant, DynamicValue)>,
+        decode_failed: bool,
+    },
     /// A topic was discovered or its type changed.
     Topic {
         name: String,
@@ -40,7 +54,10 @@ pub enum BackendEvent {
     /// Humble peer): the bytes come through, but `from_serialized_bytes`
     /// fails. Emitted at most once per (topic, type_name) so a torrent
     /// of foreign samples doesn't drown the channel.
-    DecodeFailure { topic: String, type_name: String },
+    DecodeFailure {
+        topic: String,
+        type_name: String,
+    },
     /// Refreshed publisher and subscriber endpoint lists for a topic.
     /// Emitted on the graph-poll cadence (~500 ms); each event replaces
     /// the previously known set for `topic`. `None` means the backend
@@ -56,6 +73,10 @@ pub enum BackendEvent {
 
 /// Backend trait — sources of `BackendEvent`s.
 pub trait RosBackend: Send {
+    fn epoch(&self) -> Option<Instant> {
+        None
+    }
+    fn observe(&mut self, _selected: Option<&str>, _all: bool, _paused: bool) {}
     /// Poll for any new events, returning what is currently available.
     /// Implementations may block up to `budget` if they have nothing to emit.
     fn poll(&mut self, budget: Duration) -> Vec<BackendEvent>;

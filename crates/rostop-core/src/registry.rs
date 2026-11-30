@@ -65,6 +65,10 @@ impl TopicRegistry {
         self.entries.get(name)
     }
 
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut TopicEntry> {
+        self.entries.get_mut(name)
+    }
+
     /// Insert a topic, or update its type if it already exists.
     pub fn upsert(&mut self, name: &str, type_name: &str) {
         self.entries

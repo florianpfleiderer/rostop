@@ -552,7 +552,7 @@ fn render_fullscreen_topic(f: &mut Frame, area: Rect, app: &App, rows: &[TopicTa
     // Endpoint section height is bounded so a pathological topic with dozens
     // of endpoints can't squeeze the message tree out of view.
     let endpoints = app.endpoints.get(&row.name);
-    let endpoints_height = endpoint_section_height(endpoints);
+    let endpoints_height = endpoint_section_height(endpoints).min(inner.height.saturating_sub(9));
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -772,8 +772,13 @@ fn render_fullscreen_endpoints(f: &mut Frame, area: Rect, endpoints: Option<&End
         None => (None, None),
     };
 
-    push_endpoint_section(&mut lines, "PUBLISHERS", pubs.as_deref());
-    push_endpoint_section(&mut lines, "SUBSCRIBERS", subs.as_deref());
+    let max_rows = if area.height >= endpoint_section_height(endpoints) {
+        MAX_ENDPOINT_ROWS
+    } else {
+        (area.height as usize).saturating_sub(4) / 4
+    };
+    push_endpoint_section(&mut lines, "PUBLISHERS", pubs.as_deref(), max_rows);
+    push_endpoint_section(&mut lines, "SUBSCRIBERS", subs.as_deref(), max_rows);
 
     f.render_widget(Paragraph::new(lines), area);
 }
@@ -782,6 +787,7 @@ fn push_endpoint_section(
     lines: &mut Vec<Line<'_>>,
     title: &'static str,
     items: Option<&[EndpointInfo]>,
+    max_rows: usize,
 ) {
     lines.push(Line::from(Span::styled(
         title,
@@ -808,7 +814,7 @@ fn push_endpoint_section(
     }
     let yellow = Style::default().fg(Color::Yellow);
     let dim = Style::default().fg(Color::DarkGray);
-    for ep in items.iter().take(MAX_ENDPOINT_ROWS) {
+    for ep in items.iter().take(max_rows) {
         let ns = if ep.node_namespace == "/" {
             String::new()
         } else {
@@ -841,15 +847,37 @@ fn push_endpoint_section(
             ),
         ]));
     }
-    if items.len() > MAX_ENDPOINT_ROWS {
+    if items.len() > max_rows {
         lines.push(Line::from(Span::styled(
-            format!("  +{} more", items.len() - MAX_ENDPOINT_ROWS),
+            format!("  +{} more", items.len() - max_rows),
             dim,
         )));
     }
 }
 
+fn endpoint_counts(app: &App, row: &TopicTableRow) -> String {
+    if let Some((publishers, subscribers)) = app.endpoints.get(&row.name) {
+        let count = |side: &Option<Vec<EndpointInfo>>| {
+            side.as_ref()
+                .map_or_else(|| "?".into(), |v| v.len().to_string())
+        };
+        format!("{}/{}", count(publishers), count(subscribers))
+    } else {
+        format!("{}/{}", row.publishers, row.subscribers)
+    }
+}
+
+fn unmeasured<'a>(app: &'a App, name: &str) -> Option<&'a str> {
+    app.observation
+        .get(name)
+        .and_then(|(status, measured)| (!measured).then_some(status.as_str()))
+}
+
 fn render_fullscreen_metrics(f: &mut Frame, area: Rect, app: &App, row: &TopicTableRow) {
+    if let Some(status) = unmeasured(app, &row.name) {
+        f.render_widget(Paragraph::new(status), area);
+        return;
+    }
     // Sparklines are wider than in the side panel — eat ~half the row.
     let hz_spark = app
         .hz_sparks
@@ -882,11 +910,15 @@ fn render_fullscreen_metrics(f: &mut Frame, area: Rect, app: &App, row: &TopicTa
         ]),
         Line::from(vec![
             Span::styled("PUB/SUB ", Style::default().fg(Color::Green)),
-            Span::styled(format!("{}/{}", row.publishers, row.subscribers), yellow),
+            Span::styled(endpoint_counts(app, row), yellow),
         ]),
         Line::from(vec![
             Span::styled("IDLE    ", Style::default().fg(Color::DarkGray)),
             Span::styled(format!("{} s", row.idle_secs), yellow),
+            Span::raw(format!(
+                "   preview drops {}",
+                app.preview_drops.get(&row.name).unwrap_or(&0)
+            )),
         ]),
     ];
     f.render_widget(Paragraph::new(lines), area);
@@ -978,13 +1010,15 @@ fn render_topic_table(f: &mut Frame, area: Rect, app: &mut App, rows: &[TopicTab
                 Style::default()
             };
             let pointer = if selected { "▸ " } else { "  " };
+            let measured = unmeasured(app, &r.name).is_none();
+            let metric = |text| if measured { text } else { "—".into() };
             Row::new([
                 Cell::from(format!("{pointer}{}", r.name)),
-                Cell::from(format!("{:>6.1}", r.hz)),
-                Cell::from(format!("{:>9}", fmt_bps(r.bps))),
-                Cell::from(format!("{:>6.1}", r.jitter_ms)),
+                Cell::from(metric(format!("{:>6.1}", r.hz))),
+                Cell::from(metric(format!("{:>9}", fmt_bps(r.bps)))),
+                Cell::from(metric(format!("{:>6.1}", r.jitter_ms))),
                 Cell::from(r.type_name.clone()),
-                Cell::from(format!("{}/{}", r.publishers, r.subscribers)),
+                Cell::from(endpoint_counts(app, r)),
             ])
             .style(style)
         })
@@ -1079,6 +1113,12 @@ fn render_inspector(f: &mut Frame, area: Rect, app: &App, rows: &[TopicTableRow]
         }
         None => {
             let text = match selected_row {
+                Some(r) if unmeasured(app, &r.name).is_some() => {
+                    unmeasured(app, &r.name).unwrap().to_string()
+                }
+                Some(r) if app.observation.contains_key(&r.name) => {
+                    format!("  Awaiting preview · pub/sub {}", endpoint_counts(app, r))
+                }
                 Some(r) => inspector_empty_state(r.idle_secs, r.publishers, r.subscribers),
                 None => "  (no message yet)".to_string(),
             };
@@ -1149,7 +1189,9 @@ fn render_sparklines(f: &mut Frame, area: Rect, app: &App, rows: &[TopicTableRow
         None => " rates ".into(),
     };
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if let Some(r) = selected {
+    if let Some(status) = selected.and_then(|r| unmeasured(app, &r.name)) {
+        lines.push(Line::from(status.to_string()));
+    } else if let Some(r) = selected {
         let hz_spark = app
             .hz_sparks
             .get(&r.name)
@@ -1184,12 +1226,12 @@ fn render_sparklines(f: &mut Frame, area: Rect, app: &App, rows: &[TopicTableRow
         ]));
         lines.push(Line::from(vec![
             Span::styled("PUB/SUB ", Style::default().fg(Color::Green)),
-            Span::styled(
-                format!("{}/{}", r.publishers, r.subscribers),
-                Style::default().fg(Color::Yellow),
-            ),
+            Span::styled(endpoint_counts(app, r), Style::default().fg(Color::Yellow)),
         ]));
-        lines.push(Line::from(""));
+        lines.push(Line::from(format!(
+            "Preview drops: {}",
+            app.preview_drops.get(&r.name).unwrap_or(&0)
+        )));
         lines.push(Line::from(vec![Span::styled(
             "(sparklines auto-scale to the highest sample in the window)",
             Style::default().fg(Color::DarkGray),
@@ -1211,7 +1253,7 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
     } else if app.paused {
         "[PAUSED]".to_string()
     } else {
-        "[LIVE]".to_string()
+        format!("[{}]", app.backend.label().to_uppercase())
     };
     // Filled triangles follow the htop / `top` convention: ▼ for Descending
     // (high values flow downward — i.e. listed first) and ▲ for Ascending.
@@ -1250,14 +1292,16 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(help, Style::default().fg(Color::DarkGray)),
     ];
     if let Some(notice) = app.notice.as_deref() {
-        spans.push(Span::raw("   "));
-        spans.push(Span::styled(
-            notice.to_string(),
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ));
+        spans.insert(
+            1,
+            Span::styled(
+                notice.to_string(),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        );
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }

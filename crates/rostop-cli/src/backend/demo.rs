@@ -383,8 +383,9 @@ mod tests {
             .iter()
             .any(|e| matches!(e, BackendEvent::Sample { .. })));
         backend.start -= Duration::from_secs(3600);
+        let resume = backend.start.elapsed();
         backend.observe(None, false, false);
-        assert!(backend.poll(Duration::ZERO).len() <= backend.topics.len());
+        assert!(backend.topics.iter().all(|topic| topic.next_emit >= resume));
     }
 
     #[test]

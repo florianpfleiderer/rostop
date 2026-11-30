@@ -918,12 +918,22 @@ mod tests {
             "default mode should discover the publisher before measuring it"
         );
         backend.observe(Some("/rostop_test_samples"), false, false);
+        let mut saw_bytes = false;
+        let mut saw_preview = false;
         let saw_sample = poll_until(&mut backend, deadline, |ev| {
-            matches!(
-                ev,
-                BackendEvent::Measurement { name, stats, preview: Some(_), .. }
-                    if name == "/rostop_test_samples" && stats.bps(stats.last_sample_ns().unwrap()) > 0.0
-            )
+            if let BackendEvent::Measurement {
+                name,
+                stats,
+                preview,
+                ..
+            } = ev
+            {
+                if name == "/rostop_test_samples" {
+                    saw_bytes |= stats.last_sample_ns().is_some_and(|at| stats.bps(at) > 0.0);
+                    saw_preview |= preview.is_some();
+                }
+            }
+            saw_bytes && saw_preview
         });
         assert!(
             saw_sample,

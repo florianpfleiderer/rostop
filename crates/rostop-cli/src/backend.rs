@@ -18,7 +18,7 @@ use crate::domain::DomainId;
 /// Events flowing from the backend into the application state.
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
-    Health(String),
+    Health(Option<String>),
     Observation {
         name: String,
         status: String,

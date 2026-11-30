@@ -196,6 +196,9 @@ impl RosBackend for LiveBackend {
             let mut shared = self.exchange.lock().unwrap();
             (shared.graph.take(), shared.error.take())
         };
+        if graph.is_some() && error.is_none() {
+            events.push(BackendEvent::Health(None));
+        }
         if let Some(graph) = graph {
             for (name, old) in &self.topics {
                 if graph
@@ -238,10 +241,10 @@ impl RosBackend for LiveBackend {
             }
         }
         if let Some(error) = error {
-            events.push(BackendEvent::Health(error));
+            events.push(BackendEvent::Health(Some(error)));
         }
         if self.spin_thread.as_ref().is_some_and(|t| t.is_finished()) {
-            events.push(BackendEvent::Health("ROS worker stopped".into()));
+            events.push(BackendEvent::Health(Some("ROS worker stopped".into())));
         }
         if events.is_empty() && !budget.is_zero() {
             thread::sleep(budget.min(SPIN_TICK));
@@ -256,6 +259,7 @@ struct Subscription {
     meter: Option<Meter>,
     cancel: Option<futures::channel::oneshot::Sender<()>>,
     retry_at: Instant,
+    retry_delay: Duration,
     error: String,
 }
 
@@ -332,13 +336,23 @@ fn spin_loop(
                                     || s.cancel.as_ref().is_some_and(|c| c.is_canceled())
                             });
                             if replace {
-                                subscriptions.remove(&name);
+                                let retry_delay = subscriptions
+                                    .remove(&name)
+                                    .filter(|s| {
+                                        s.meter.is_none()
+                                            && s.type_name == types[0]
+                                            && s.qos == fingerprint
+                                    })
+                                    .map_or(GRAPH_POLL_INTERVAL, |s| {
+                                        (s.retry_delay * 2).min(Duration::from_secs(8))
+                                    });
                                 let mut sub = Subscription {
                                     type_name: types[0].clone(),
                                     qos: fingerprint,
                                     meter: None,
                                     cancel: None,
-                                    retry_at: Instant::now() + Duration::from_secs(2),
+                                    retry_at: Instant::now() + retry_delay,
+                                    retry_delay,
                                     error: String::new(),
                                 };
                                 match node.subscribe_raw(&name, &types[0], qos) {
@@ -382,7 +396,9 @@ fn spin_loop(
                         );
                     }
                     subscriptions.retain(|name, _| graph.contains_key(name));
-                    shared.lock().unwrap().graph = Some(graph);
+                    let mut exchange = shared.lock().unwrap();
+                    exchange.graph = Some(graph);
+                    exchange.error = None;
                 }
             }
         }

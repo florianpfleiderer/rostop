@@ -79,6 +79,7 @@ pub struct TopicActivity {
 
 pub struct App {
     pub all_topics: bool,
+    pub backend_health: Option<String>,
     pub observation: HashMap<String, (String, bool)>,
     pub preview_drops: HashMap<String, u64>,
     pub backend: Box<dyn RosBackend>,
@@ -156,6 +157,7 @@ impl App {
         let start = backend.epoch().unwrap_or_else(Instant::now);
         Self {
             all_topics: false,
+            backend_health: None,
             observation: HashMap::new(),
             preview_drops: HashMap::new(),
             backend,
@@ -279,7 +281,7 @@ impl App {
                     self.registry.set_endpoints(&name, publishers, subscribers);
                     self.registry.mark_seen(&name, elapsed_ns);
                 }
-                BackendEvent::Health(message) => self.notice = Some(message),
+                BackendEvent::Health(message) => self.backend_health = message,
                 BackendEvent::Observation {
                     name,
                     status,

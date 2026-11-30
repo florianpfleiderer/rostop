@@ -1295,7 +1295,7 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
         Span::raw("   "),
         Span::styled(help, Style::default().fg(Color::DarkGray)),
     ];
-    if let Some(notice) = app.notice.as_deref() {
+    if let Some(notice) = app.backend_health.as_deref().or(app.notice.as_deref()) {
         spans.insert(
             1,
             Span::styled(

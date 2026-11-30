@@ -83,13 +83,16 @@ impl RosBackend for DemoBackend {
             // Emit any topics whose next_emit time has arrived.
             let mut emitted_any = false;
             for t in self.topics.iter_mut() {
+                if now.saturating_sub(t.next_emit) > Duration::from_secs(1) {
+                    t.next_emit = now;
+                }
                 while t.next_emit <= now {
                     let value = build_value(t);
                     out.push(BackendEvent::Sample {
                         name: t.name.into(),
                         bytes: t.bytes_per_msg,
                         value,
-                        at: Instant::now(),
+                        at: self.start + t.next_emit,
                     });
                     t.seq = t.seq.wrapping_add(1);
                     let period_s = 1.0 / t.rate_hz;

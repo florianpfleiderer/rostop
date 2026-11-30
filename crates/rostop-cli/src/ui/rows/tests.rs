@@ -53,18 +53,14 @@ fn build_rows_populates_endpoint_counts() {
 }
 
 #[test]
-fn build_rows_reports_idle_secs_zero_when_first_seen_unset() {
-    let r = populated_registry();
-    // populated_registry() never calls mark_seen, so every entry has
-    // first_seen_ns == None and idle_secs must be 0.
-    let rows = build_rows(&r, SortKey::Name, SortOrder::Ascending, ns(10.0));
-    for row in &rows {
-        assert_eq!(
-            row.idle_secs, 0,
-            "row {:?} should report 0 idle_secs",
-            row.name
-        );
-    }
+fn idle_time_uses_last_arrival_for_topics_with_samples() {
+    let rows = build_rows(
+        &populated_registry(),
+        SortKey::Name,
+        SortOrder::Ascending,
+        ns(10.0),
+    );
+    assert!(rows.iter().all(|row| row.idle_secs == 9));
 }
 
 #[test]

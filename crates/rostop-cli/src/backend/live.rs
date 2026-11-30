@@ -293,6 +293,7 @@ fn spin_loop(
                                     },
                                     _ = cancel_rx => break,
                                 };
+                                let at = Instant::now();
                                 let (value, decode_failed) =
                                     decode_sample(decoder.as_mut(), &bytes);
                                 if decode_failed && !emitted_decode_failure {
@@ -306,7 +307,7 @@ fn spin_loop(
                                     name: name_owned.clone(),
                                     bytes: bytes.len() as u32,
                                     value,
-                                    at: Instant::now(),
+                                    at,
                                 }) {
                                     Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
                                     Err(mpsc::TrySendError::Disconnected(_)) => break,

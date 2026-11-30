@@ -8,6 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Live observation measures the selected topic by default. Use `--all-topics` for rates across the graph. Measurements use per-message arrival times and remain independent of preview decoding and local preview drops.
+- Topic selection follows the topic name through sorting. Pausing discards incoming samples while discovery continues. The focus view reports unavailable endpoint data and subscription errors.
+
 - **Default sort is now `Name` ascending** instead of `Hz` descending. On a
   busy system, similarly-rated topics swap places visibly every second and
   the user lands on a moving target the moment they open the TUI — alphabetical

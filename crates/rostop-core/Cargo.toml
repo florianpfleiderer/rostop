@@ -9,7 +9,6 @@ authors.workspace = true
 description = "Pure-logic core for rostop: stats, registry, rendering helpers. No ROS2 dependency."
 
 [dependencies]
-thiserror.workspace = true
 
 [dev-dependencies]
 # kept minimal — pure-logic tests

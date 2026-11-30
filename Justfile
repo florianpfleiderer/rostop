@@ -22,11 +22,11 @@ shell-jazzy:
 
 # Run cargo test (workspace) inside the Jazzy container
 test-jazzy *args:
-    ROSTOP_DISTRO=jazzy ./scripts/dev.sh "cargo test --workspace {{args}}"
+    ROSTOP_DISTRO=jazzy ./scripts/dev.sh "cargo test --workspace --all-targets {{args}} && cargo test -p rostop-cli --features live {{args}} -- --test-threads=1"
 
 # Build the workspace inside the Jazzy container
 build-jazzy *args:
-    ROSTOP_DISTRO=jazzy ./scripts/dev.sh "cargo build --workspace {{args}}"
+    ROSTOP_DISTRO=jazzy ./scripts/dev.sh "cargo build --workspace --features live {{args}}"
 
 # Run the CLI against a real Jazzy ROS 2 system on the host (host network so DDS
 # discovery works). Honours ROS_DOMAIN_ID (default 0) and RMW_IMPLEMENTATION
@@ -58,7 +58,7 @@ fmt-jazzy:
 
 # Lint inside the Jazzy container
 clippy-jazzy:
-    ROSTOP_DISTRO=jazzy ./scripts/dev.sh "cargo clippy --workspace --all-targets -- -D warnings"
+    ROSTOP_DISTRO=jazzy ./scripts/dev.sh "cargo clippy --workspace --all-targets -- -D warnings && cargo clippy -p rostop-cli --features live --all-targets -- -D warnings"
 
 # Clean cargo artifacts in the Jazzy container
 clean-jazzy:
@@ -93,11 +93,11 @@ shell-humble:
 
 # Run cargo test (workspace) inside the Humble container
 test-humble *args:
-    ROSTOP_DISTRO=humble ./scripts/dev.sh "cargo test --workspace {{args}}"
+    ROSTOP_DISTRO=humble ./scripts/dev.sh "cargo test --workspace --all-targets {{args}} && cargo test -p rostop-cli --features live {{args}} -- --test-threads=1"
 
 # Build the workspace inside the Humble container
 build-humble *args:
-    ROSTOP_DISTRO=humble ./scripts/dev.sh "cargo build --workspace {{args}}"
+    ROSTOP_DISTRO=humble ./scripts/dev.sh "cargo build --workspace --features live {{args}}"
 
 # Run the CLI against a real Humble ROS 2 system on the host (host network so DDS
 # discovery works). Honours ROS_DOMAIN_ID (default 0) and RMW_IMPLEMENTATION
@@ -128,7 +128,7 @@ fmt-humble:
 
 # Lint inside the Humble container
 clippy-humble:
-    ROSTOP_DISTRO=humble ./scripts/dev.sh "cargo clippy --workspace --all-targets -- -D warnings"
+    ROSTOP_DISTRO=humble ./scripts/dev.sh "cargo clippy --workspace --all-targets -- -D warnings && cargo clippy -p rostop-cli --features live --all-targets -- -D warnings"
 
 # Clean cargo artifacts in the Humble container
 clean-humble:

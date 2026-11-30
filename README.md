@@ -9,7 +9,7 @@
 
 > Interactive TUI for inspecting and debugging ROS 2 topics — like `htop`, for robots.
 
-`rostop` is a fast, terminal-native tool for inspecting a running ROS 2 system: live topic list with rate / bandwidth / jitter, drill-in message inspector with decoded fields and sparklines, filter, sort, search. Built in Rust with [`ratatui`](https://github.com/ratatui-org/ratatui) and a swappable backend trait.
+`rostop` is a fast, terminal-native tool for inspecting a running ROS 2 system: live topic list with rate / bandwidth / jitter, drill-in message inspector with decoded fields and sparklines and sortable columns. Built in Rust with [`ratatui`](https://github.com/ratatui-org/ratatui) and a swappable backend trait.
 
 ```text
 ┌ rostop ─ demo ─ 6 topics ──────────────────────────────────────────────────────────────────────────────────┐
@@ -31,17 +31,16 @@
 │  · y: 0                                                        ││                                          │
 │  · z: 0.2968074739870145                                       ││                                          │
 └────────────────────────────────────────────────────────────────┘└──────────────────────────────────────────┘
-[LIVE]  sort:Hz▼   j/k:move  l:inspect  f:focus  s:sort  p:pause  q:quit
+[DEMO]  sort:Hz▼   j/k:move  l:inspect  f:focus  s:sort  p:pause  q:quit
 ```
 
 ## Why
 
 `rqt` is heavy and Qt-bound, Foxglove is Electron, `ros2 topic` is one-shot and slow. None of them give the "system at a glance" experience of `htop` over plain SSH. `rostop` aims to fill that gap:
 
-- Open it on a robot via SSH, see the entire DDS graph at 60 FPS.
+- Open it on a robot via SSH, inspect the DDS graph with a 50 ms UI polling interval.
 - Hit `j/k` to scroll, watch sparklines for the selected topic fill in.
 - Sort by Hz or bandwidth to find the slowpokes and the firehoses.
-- Filter on type or name to focus on a subsystem.
 - Inspect message contents with a decoded field tree (dynamic introspection — no `.msg` codegen required).
 
 ## Quick start
@@ -171,6 +170,14 @@ ros2 topic list   # should show the topics your robot is publishing
 
 If that's empty, rostop will be empty too — fix discovery first.
 
+## Live measurements
+
+By default rostop discovers all topics and subscribes to the selected topic. Use `rostop --all-topics` to compare rates across the graph. A dash means measurement is inactive. A question mark in the endpoint counts means that side of discovery is unavailable.
+
+Hz, bandwidth, jitter and idle time use the local monotonic time at which the backend receives each serialized message from r2r. The selected topic has a decoded inspector preview at up to 10 Hz. If the UI falls behind, the latest preview replaces the pending one and the preview drop counter increases. The counter covers local preview replacement only. Transport losses before r2r delivers the message are outside this measurement.
+
+While paused, rostop continues refreshing the graph and discards incoming samples. Existing measurements age out of the one-second window.
+
 ## Keybindings
 
 | Key            | Action                            |
@@ -214,27 +221,16 @@ The inspector pane only ever shows one level of the message tree at a time, so e
    └──────────────────┘                       └──────────────────────┘
 ```
 
-- `crates/rostop-core` — pure-logic primitives. No ROS dependency. 25 unit tests cover Hz / BW / jitter computation, sample eviction, registry CRUD + sort + filter, sparkline rendering, and dynamic message tree flattening.
+- `crates/rostop-core` — pure-logic primitives. No ROS dependency. Unit tests cover Hz / BW / jitter computation, sample eviction, registry updates and sorting, sparkline rendering, and dynamic message tree flattening.
 - `crates/rostop-cli` — the binary. ratatui rendering, key handling, demo backend, and (gated behind the `live` cargo feature) the r2r-backed `LiveBackend` plus integration tests that drive `ros2 topic pub` against it.
 
-## Test summary
-
-```
-crates/rostop-core   25 unit tests   stats, registry, sparkline, message
-crates/rostop-cli     8 unit tests   demo backend, table row builder, fmt helpers
-crates/rostop-cli     2 integration  full app + render → TestBackend buffer
-                                     ───
-                                     35 tests, all green
-crates/rostop-cli   + 3 live tests   ros2 topic pub → LiveBackend (--features live)
-```
-
-Run them yourself with `just test-jazzy` / `just test-humble` (Docker) or `cargo test --workspace` (local).
+Run the default suite with `cargo test --workspace --all-targets`. For ROS integration, `just test-humble` and `just test-jazzy` also run the live tests serially in the corresponding container.
 
 ## Roadmap
 
 Shipped:
 
-- [x] **Topic list with Hz / BW / jitter** + sparklines, filter, sort, search.
+- [x] **Topic list with Hz / BW / jitter** + sparklines and sortable columns.
 - [x] **Demo backend** — fabricated 6-topic system, runs anywhere with no ROS install.
 - [x] **Live backend** — r2r-based, accurate wire-byte counts via `subscribe_raw`.
 - [x] **Message inspector** — dynamic field-tree decoding, no `.msg` codegen required; large arrays elided so `Image` / `PointCloud2` stay responsive.

@@ -30,11 +30,11 @@ jobs:
       matrix:
         include:
           - distro: humble
-            image: ros:humble-ros-base
+            image: ros:humble-ros-base@sha256:a18afd4a42ad603579d03b9012385dfeaf2e848423f0a6c41699766e7849c86c
             # rmw_fastrtps_cpp is Humble's default; do not install cyclonedds here.
             extra_ros_pkgs: ""
           - distro: jazzy
-            image: ros:jazzy-ros-base
+            image: ros:jazzy-ros-base@sha256:5147d3ae250ce754afd399f6bfec15b33dd4e473ca357e30432a3182031bfad6
             extra_ros_pkgs: "ros-jazzy-rmw-cyclonedds-cpp"
     runs-on: ubuntu-latest
     container:
@@ -74,7 +74,7 @@ jobs:
 
       - name: Install cargo-deb
         shell: bash
-        run: cargo install cargo-deb --locked --version ^2
+        run: cargo install cargo-deb --locked --version =2.12.1
 
       - name: cargo build --release --features live
         shell: bash

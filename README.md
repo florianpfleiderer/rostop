@@ -9,7 +9,7 @@
 
 > Interactive TUI for inspecting and debugging ROS 2 topics — like `htop`, for robots.
 
-`rostop` is a fast, terminal-native tool for inspecting a running ROS 2 system: live topic list with rate / bandwidth / jitter, drill-in message inspector with decoded fields and sparklines and sortable columns. Built in Rust with [`ratatui`](https://github.com/ratatui-org/ratatui) and a swappable backend trait.
+`rostop` is a fast, terminal-native tool for inspecting a running ROS 2 system: live topic list with rate / bandwidth / jitter, drill-in message inspector with decoded fields, sparklines, and sortable columns. Built in Rust with [`ratatui`](https://github.com/ratatui-org/ratatui) and a swappable backend trait.
 
 ```text
 ┌ rostop ─ demo ─ 6 topics ──────────────────────────────────────────────────────────────────────────────────┐
@@ -40,7 +40,7 @@
 
 - Open it on a robot via SSH, inspect the DDS graph with a 50 ms UI polling interval.
 - Hit `j/k` to scroll, watch sparklines for the selected topic fill in.
-- Sort by Hz or bandwidth to find the slowpokes and the firehoses.
+- Use `--all-topics` and sort by Hz or bandwidth to compare traffic across topics.
 - Inspect message contents with a decoded field tree (dynamic introspection — no `.msg` codegen required).
 
 ## Quick start
@@ -159,7 +159,7 @@ Environment variables (read from the calling shell, forwarded into the container
 Caveats:
 
 - `--network=host` is Linux-only. On macOS / Windows Docker Desktop, host networking does not bridge to the LAN; use a native install or run the container inside a Linux VM that's on the robot's network.
-- Cross-distro / cross-RMW peers don't work — `r2r` is linked against one specific stack and CDR decode will fail on samples from peers built against another. rostop will still open and show the topic graph, and the status bar will surface a one-shot `INFO: possible distro/RMW mismatch …` hint once it sees a sample fail to decode. Pick the matching recipe instead of overriding `RMW_IMPLEMENTATION`.
+- If the inspector reports `Decode unavailable`, compare the selected topic type and installed message packages with the ROS environment used to build rostop. Raw traffic still contributes to rate and bandwidth when the inspector cannot decode it.
 - Multicast must reach between host and target. Different subnets / restrictive switches break discovery — fall back to `CYCLONEDDS_URI` with explicit unicast peers (Jazzy) or a similar Fast DDS peer-list XML (Humble).
 
 Sanity check from inside the container (`just shell-jazzy` / `just shell-humble`, then):

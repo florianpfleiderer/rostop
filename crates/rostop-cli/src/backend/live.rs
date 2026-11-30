@@ -908,6 +908,15 @@ mod tests {
         );
         let mut backend = LiveBackend::new().expect("LiveBackend new");
         let deadline = Instant::now() + Duration::from_secs(10);
+        let discovered = poll_until(&mut backend, deadline, |ev| {
+            matches!(ev,
+                BackendEvent::Observation { name, measured: false, .. } if name == "/rostop_test_samples"
+            )
+        });
+        assert!(
+            discovered,
+            "default mode should discover the publisher before measuring it"
+        );
         backend.observe(Some("/rostop_test_samples"), false, false);
         let saw_sample = poll_until(&mut backend, deadline, |ev| {
             matches!(

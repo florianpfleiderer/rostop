@@ -108,7 +108,7 @@ fn render_node_graph(f: &mut Frame, area: Rect, app: &App, rows: &[TopicTableRow
     let active = activity.last_sample_ns > 0
         && elapsed_ns.saturating_sub(activity.last_sample_ns) <= GRAPH_ACTIVITY_NS;
     let phase = ((elapsed_ns / 80_000_000) + activity.sequence) as usize;
-    let status = if active { "TRAFFIC" } else { "IDLE" };
+    let status = unmeasured(app, topic).unwrap_or(if active { "TRAFFIC" } else { "IDLE" });
     let status_style = if active {
         Style::default()
             .fg(Color::Black)
@@ -171,7 +171,11 @@ fn render_node_graph(f: &mut Frame, area: Rect, app: &App, rows: &[TopicTableRow
                 ),
             ]),
             Line::from(Span::styled(
-                format!(" {}  ·  {}", row.type_name, traffic_copy(active)),
+                format!(
+                    " {}  ·  {}",
+                    row.type_name,
+                    unmeasured(app, topic).unwrap_or_else(|| traffic_copy(active))
+                ),
                 Style::default().fg(Color::DarkGray),
             )),
         ]),

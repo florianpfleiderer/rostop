@@ -24,6 +24,7 @@ use rostop_core::endpoint::{
     ReliabilityKind,
 };
 use rostop_core::message::DynamicValue;
+use rostop_core::stats::TopicStats;
 
 use crate::backend::{BackendEvent, RosBackend};
 use crate::domain::{resolve_domain, DomainId, DomainProbeResult, ProbeConfig};

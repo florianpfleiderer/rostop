@@ -330,6 +330,10 @@ impl App {
                     }
                 }
                 BackendEvent::TopicRemoved(name) => {
+                    if self.selected_name.as_ref() == Some(&name) {
+                        self.fullscreen = false;
+                        self.focus = Focus::Topics;
+                    }
                     self.observation.remove(&name);
                     self.preview_drops.remove(&name);
                     self.registry.remove(&name);
@@ -694,11 +698,11 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
                         (KeyCode::Esc, _) | (KeyCode::Char('g'), _) => {
                             app.leave_node_graph();
                         }
-                        (KeyCode::Char('f'), _) => {
+                        (KeyCode::Char('f'), _) if app.node_graph_topic == app.selected_name => {
                             app.leave_node_graph();
                             app.fullscreen = true;
                         }
-                        (KeyCode::Char('w'), _) => {
+                        (KeyCode::Char('w'), _) if app.node_graph_topic == app.selected_name => {
                             if let Some(topic) = app.node_graph_topic.clone() {
                                 app.leave_node_graph();
                                 app.fullscreen = true;

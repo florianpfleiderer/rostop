@@ -26,7 +26,7 @@ use rostop_core::endpoint::{
 use rostop_core::message::DynamicValue;
 use rostop_core::stats::TopicStats;
 
-use crate::backend::{BackendEvent, RosBackend};
+use crate::backend::{BackendEvent, Observation, RosBackend};
 use crate::domain::{resolve_domain, DomainId, DomainProbeResult, ProbeConfig};
 
 const GRAPH_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -97,7 +97,7 @@ type Meter = Arc<Mutex<Ingress>>;
 struct GraphTopic {
     type_name: String,
     endpoints: rostop_core::endpoint::EndpointSets,
-    status: String,
+    status: Observation,
     meter: Option<Meter>,
 }
 
@@ -227,10 +227,18 @@ impl RosBackend for LiveBackend {
                     publishers: publishers.clone(),
                     subscribers: subscribers.clone(),
                 });
+                // A new subscription has its own arrival history, including when both
+                // graph snapshots report the topic as measured.
+                let renewed = self
+                    .topics
+                    .get(name)
+                    .and_then(|old| old.meter.as_ref())
+                    .zip(topic.meter.as_ref())
+                    .is_some_and(|(old, new)| !Arc::ptr_eq(old, new));
                 events.push(BackendEvent::Observation {
                     name: name.clone(),
-                    status: topic.status.clone(),
-                    measured: topic.meter.is_some(),
+                    renewed,
+                    state: topic.status.clone(),
                 });
             }
             self.topics = graph;
@@ -313,9 +321,16 @@ fn spin_loop(
                                         .collect()
                                 });
                         let wanted = interest.all || interest.selected.as_ref() == Some(&name);
-                        let mut status = "not measured".to_string();
+                        let mut status = Observation::Unavailable("not measured".into());
                         if types.len() != 1 {
-                            status = format!("ambiguous types: {}", types.join(", "));
+                            status = if types.is_empty() {
+                                Observation::Unavailable("no advertised type".into())
+                            } else {
+                                Observation::TypeConflict(format!(
+                                    "ambiguous types: {}",
+                                    types.join(", ")
+                                ))
+                            };
                             subscriptions.remove(&name);
                         } else if wanted {
                             let profiles: Vec<_> = pubs
@@ -377,7 +392,12 @@ fn spin_loop(
                                 }
                                 subscriptions.insert(name.clone(), sub);
                             }
-                            status = subscriptions[&name].error.clone();
+                            let sub = &subscriptions[&name];
+                            status = if sub.meter.is_some() {
+                                Observation::Measured
+                            } else {
+                                Observation::Unavailable(sub.error.clone())
+                            };
                         } else {
                             subscriptions.remove(&name);
                         }
@@ -910,7 +930,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let discovered = poll_until(&mut backend, deadline, |ev| {
             matches!(ev,
-                BackendEvent::Observation { name, measured: false, .. } if name == "/rostop_test_samples"
+                BackendEvent::Observation { name, state: Observation::Unavailable(_), .. } if name == "/rostop_test_samples"
             )
         });
         assert!(

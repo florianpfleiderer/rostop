@@ -407,3 +407,23 @@ fn rendering_with_no_data_does_not_panic() {
     render_once(&mut terminal, &mut app);
     // Just reaching here without a panic is the assertion.
 }
+
+#[test]
+fn radar_shows_type_evidence_and_measurement_coverage_at_80_columns() {
+    let mut handle = AppHandle::demo();
+    handle.tick(Duration::ZERO);
+    handle.app.radar = Some(Default::default());
+    let dump = render_dump(&mut handle, 80, 16);
+    for text in [
+        "Health Radar",
+        "Measuring 7 of 9 topics",
+        "ERROR  Type conflict",
+        "/demo/type_conflict",
+        "std_msgs/msg/Bool, std_msgs/msg/String",
+        "Check that endpoints agree",
+        "Enter:inspect topic",
+    ] {
+        assert!(dump.contains(text), "{text} missing\n{dump}");
+    }
+    assert!(!dump.contains("/demo/unmeasured"));
+}

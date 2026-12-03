@@ -15,14 +15,32 @@ use rostop_core::message::DynamicValue;
 
 use crate::domain::DomainId;
 
+/// Observation state from the most recent discovery pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Observation {
+    Measured,
+    Unavailable(String),
+    TypeConflict(String),
+}
+
+impl Observation {
+    pub fn unavailable_reason(&self) -> Option<&str> {
+        match self {
+            Self::Measured => None,
+            Self::Unavailable(reason) | Self::TypeConflict(reason) => Some(reason),
+        }
+    }
+}
+
 /// Events flowing from the backend into the application state.
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
     Health(Option<String>),
     Observation {
         name: String,
-        status: String,
-        measured: bool,
+        state: Observation,
+        /// An active subscription was replaced between graph snapshots.
+        renewed: bool,
     },
     Measurement {
         name: String,

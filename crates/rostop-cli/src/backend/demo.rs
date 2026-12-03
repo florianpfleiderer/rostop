@@ -9,7 +9,7 @@ use rostop_core::endpoint::{
 };
 use rostop_core::message::DynamicValue;
 
-use super::{BackendEvent, RosBackend};
+use super::{BackendEvent, Observation, RosBackend};
 
 struct DemoTopic {
     name: &'static str,
@@ -40,6 +40,44 @@ impl DemoBackend {
             paused: false,
         }
     }
+
+    fn emit_due(&mut self, now: Duration, out: &mut Vec<BackendEvent>) -> bool {
+        let mut emitted_any = false;
+        for t in self.topics.iter_mut() {
+            if now.saturating_sub(t.next_emit) > Duration::from_secs(1) {
+                t.next_emit = now;
+            }
+            while t.next_emit <= now {
+                // The demo heartbeat runs for two seconds in each 12-second cycle.
+                if t.name == "/demo/heartbeat" {
+                    let phase =
+                        Duration::new(t.next_emit.as_secs() % 12, t.next_emit.subsec_nanos());
+                    if phase >= Duration::from_secs(2) {
+                        t.next_emit += Duration::from_secs(12) - phase;
+                        continue;
+                    }
+                }
+                let value = build_value(t);
+                out.push(BackendEvent::Sample {
+                    name: t.name.into(),
+                    bytes: t.bytes_per_msg,
+                    value,
+                    at: self.start + t.next_emit,
+                });
+                t.seq = t.seq.wrapping_add(1);
+                let period_s = 1.0 / t.rate_hz;
+                let jitter_s = if t.jitter > 0.0 {
+                    let phase = (t.seq as f64 * 1.6180339887) % 1.0;
+                    (phase - 0.5) * 2.0 * period_s * t.jitter
+                } else {
+                    0.0
+                };
+                t.next_emit += Duration::from_secs_f64((period_s + jitter_s).max(1e-4));
+                emitted_any = true;
+            }
+        }
+        emitted_any
+    }
 }
 
 impl Default for DemoBackend {
@@ -49,6 +87,10 @@ impl Default for DemoBackend {
 }
 
 impl RosBackend for DemoBackend {
+    fn epoch(&self) -> Option<Instant> {
+        Some(self.start)
+    }
+
     fn observe(&mut self, _: Option<&str>, _: bool, paused: bool) {
         if self.paused && !paused {
             let now = self.start.elapsed();
@@ -73,6 +115,11 @@ impl RosBackend for DemoBackend {
                     publishers: t.publishers,
                     subscribers: t.subscribers,
                 });
+                out.push(BackendEvent::Observation {
+                    name: t.name.into(),
+                    state: Observation::Measured,
+                    renewed: false,
+                });
                 out.push(BackendEvent::Endpoints {
                     topic: t.name.into(),
                     publishers: Some(fake_endpoints(
@@ -87,6 +134,32 @@ impl RosBackend for DemoBackend {
                     )),
                 });
             }
+            for (name, type_name, state) in [
+                (
+                    "/demo/unmeasured",
+                    "std_msgs/msg/Bool",
+                    Observation::Unavailable("not measured".into()),
+                ),
+                (
+                    "/demo/type_conflict",
+                    "std_msgs/msg/Bool | std_msgs/msg/String",
+                    Observation::TypeConflict(
+                        "ambiguous types: std_msgs/msg/Bool, std_msgs/msg/String".into(),
+                    ),
+                ),
+            ] {
+                out.push(BackendEvent::Topic {
+                    name: name.into(),
+                    type_name: type_name.into(),
+                    publishers: 1,
+                    subscribers: 1,
+                });
+                out.push(BackendEvent::Observation {
+                    name: name.into(),
+                    state,
+                    renewed: false,
+                });
+            }
             self.announced = true;
         }
         if self.paused {
@@ -94,33 +167,7 @@ impl RosBackend for DemoBackend {
         }
         let deadline = Instant::now() + budget;
         loop {
-            let now = self.start.elapsed();
-            // Emit any topics whose next_emit time has arrived.
-            let mut emitted_any = false;
-            for t in self.topics.iter_mut() {
-                if now.saturating_sub(t.next_emit) > Duration::from_secs(1) {
-                    t.next_emit = now;
-                }
-                while t.next_emit <= now {
-                    let value = build_value(t);
-                    out.push(BackendEvent::Sample {
-                        name: t.name.into(),
-                        bytes: t.bytes_per_msg,
-                        value,
-                        at: self.start + t.next_emit,
-                    });
-                    t.seq = t.seq.wrapping_add(1);
-                    let period_s = 1.0 / t.rate_hz;
-                    let jitter_s = if t.jitter > 0.0 {
-                        let phase = (t.seq as f64 * 1.6180339887) % 1.0;
-                        (phase - 0.5) * 2.0 * period_s * t.jitter
-                    } else {
-                        0.0
-                    };
-                    t.next_emit += Duration::from_secs_f64((period_s + jitter_s).max(1e-4));
-                    emitted_any = true;
-                }
-            }
+            let emitted_any = self.emit_due(self.start.elapsed(), &mut out);
             // If we've passed the budget, exit. Otherwise sleep until next event.
             let now2 = Instant::now();
             if now2 >= deadline {
@@ -262,6 +309,9 @@ fn build_value(t: &DemoTopic) -> DynamicValue {
                 ]),
             ),
         ]),
+        "std_msgs/msg/UInt64" => {
+            DynamicValue::Struct(vec![("data".into(), DynamicValue::U64(t.seq))])
+        }
         _ => DynamicValue::Struct(vec![("seq".into(), DynamicValue::U64(t.seq))]),
     }
 }
@@ -298,6 +348,17 @@ fn fake_endpoints(node_prefix: &str, topic_type: &str, count: usize) -> Vec<Endp
 fn default_topics() -> Vec<DemoTopic> {
     let zero = Duration::from_secs(0);
     vec![
+        DemoTopic {
+            name: "/demo/heartbeat",
+            type_name: "std_msgs/msg/UInt64",
+            publishers: 1,
+            subscribers: 1,
+            rate_hz: 5.0,
+            bytes_per_msg: 12,
+            next_emit: zero,
+            seq: 0,
+            jitter: 0.0,
+        },
         DemoTopic {
             name: "/scan",
             type_name: "sensor_msgs/msg/LaserScan",
@@ -386,6 +447,36 @@ mod tests {
         let resume = backend.start.elapsed();
         backend.observe(None, false, false);
         assert!(backend.topics.iter().all(|topic| topic.next_emit >= resume));
+    }
+
+    #[test]
+    fn demo_radar_ranks_conflict_then_silence_and_recovers_on_schedule() {
+        use crate::app::App;
+        let mut demo = DemoBackend::new();
+        let mut app = App::new(Box::new(DemoBackend::new()));
+        app.start = demo.start;
+        app.radar = Some(Default::default());
+        app.ingest_for_tests(demo.poll(Duration::ZERO));
+        for second in 1..=12 {
+            let at = Duration::from_secs(second);
+            let mut events = Vec::new();
+            demo.emit_due(at, &mut events);
+            app.ingest_for_tests(events);
+            app.refresh_radar(at.as_nanos() as u64);
+            let topics: Vec<_> = app
+                .radar
+                .as_ref()
+                .unwrap()
+                .findings
+                .iter()
+                .map(|f| f.topic.as_str())
+                .collect();
+            if (7..12).contains(&second) {
+                assert_eq!(topics, ["/demo/type_conflict", "/demo/heartbeat"]);
+            } else {
+                assert_eq!(topics, ["/demo/type_conflict"]);
+            }
+        }
     }
 
     #[test]

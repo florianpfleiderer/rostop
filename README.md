@@ -189,12 +189,21 @@ While paused, rostop continues refreshing the graph and discards incoming sample
 | `f`            | from the topic table, open a **focus** view — a single-topic panel filling the whole terminal (bigger metrics, wider sparklines, full-width message tree). Press `f` again (or `Esc`) to return to the split-pane layout |
 | `g`            | open the selected topic's live **node graph**: publishing nodes → topic → subscribing nodes. Recent topic traffic animates candidate paths; `g` or `Esc` returns |
 | `w`            | open the selected topic's **waveform scope**. `Tab`/`Shift-Tab` selects numeric fields, `+`/`-` changes the time window, `0` resets it, and `a` locks/unlocks the Y axis |
+| `H`            | open **Health Radar** from the main view. Use `j`/`k` or the arrow keys to select a finding, `Enter` to inspect its topic, and `Esc` to return |
 | `D`            | scan domains 0–10 plus the current domain and show domains with visible peer publishers; `D` or `Esc` closes/cancels the scan |
 | `s`            | cycle sort key (Name → Hz → BW → Type). Order auto-flips: Name/Type ascending, Hz/BW descending |
 | `p`            | pause / resume sample ingestion   |
 | `q` / `Ctrl-C` | quit                              |
 
 The inspector pane only ever shows one level of the message tree at a time, so even very large structures (e.g. a `tf2_msgs/msg/TFMessage` with hundreds of transforms) stay readable. Drill in to a single `transforms[i]` to see just its fields; `h` pops back to the list. The currently focused pane is highlighted with a yellow border; the inactive pane keeps its cursor visible but dimmed.
+
+### Health Radar
+
+Press `H` to see conflicting advertised types and previously active streams that have gone silent. Select a finding to read its evidence and a suggested check. The header shows how many discovered topics rostop is measuring. In live mode, use `--all-topics` for graph-wide traffic measurements.
+
+Silence requires three arrivals during uninterrupted measurement. A stream is flagged after five seconds or five times the larger of its last two arrival gaps, whichever is longer. Receiving a sample clears the warning. Pausing, losing graph visibility or replacing a subscription requires fresh timing evidence.
+
+Try `rostop --demo` and press `H`. The two types on `/demo/type_conflict` appear immediately. After about seven seconds, `/demo/heartbeat` also appears, then clears when its next burst arrives at twelve seconds. The discovered `/demo/unmeasured` topic stays outside the silence ranking.
 
 ## Architecture
 

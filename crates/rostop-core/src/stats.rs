@@ -16,6 +16,8 @@ use std::collections::VecDeque;
 pub struct TopicStats {
     window_ns: u64,
     samples: VecDeque<Sample>,
+    // Cadence also spans arrivals evicted from the rolling rate window.
+    arrivals: [Option<u64>; 3],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -30,6 +32,7 @@ impl TopicStats {
         Self {
             window_ns,
             samples: VecDeque::new(),
+            arrivals: [None; 3],
         }
     }
 
@@ -37,6 +40,16 @@ impl TopicStats {
     /// Older samples falling outside the rolling window are evicted so memory
     /// remains bounded regardless of stream length.
     pub fn record(&mut self, t_ns: u64, bytes: u32) {
+        self.record_arrival(t_ns);
+        self.record_window_sample(t_ns, bytes);
+    }
+
+    fn record_arrival(&mut self, t_ns: u64) {
+        self.arrivals.rotate_left(1);
+        self.arrivals[2] = Some(t_ns);
+    }
+
+    fn record_window_sample(&mut self, t_ns: u64, bytes: u32) {
         self.samples.push_back(Sample { t_ns, bytes });
         let cutoff = t_ns.saturating_sub(self.window_ns);
         while let Some(front) = self.samples.front() {
@@ -50,9 +63,26 @@ impl TopicStats {
 
     /// Merge arrivals collected since the previous UI poll, retaining their event times.
     pub fn append(&mut self, batch: Self) {
-        for sample in batch.samples {
-            self.record(sample.t_ns, sample.bytes);
+        for arrival in batch.arrivals.into_iter().flatten() {
+            self.record_arrival(arrival);
         }
+        for sample in batch.samples {
+            self.record_window_sample(sample.t_ns, sample.bytes);
+        }
+    }
+
+    /// Return the quiet duration after three uninterrupted arrivals establish a cadence.
+    /// Ignore arrivals preceding the latest pause or loss of graph visibility.
+    pub fn silence_ns(&self, now_ns: u64, continuous_since_ns: u64) -> Option<u64> {
+        let [Some(a), Some(b), Some(c)] = self.arrivals else {
+            return None;
+        };
+        if a < continuous_since_ns || b <= a || c <= b {
+            return None;
+        }
+        let threshold = (b - a).max(c - b).saturating_mul(5).max(5_000_000_000);
+        let quiet = now_ns.saturating_sub(c);
+        (quiet >= threshold).then_some(quiet)
     }
 
     pub fn last_sample_ns(&self) -> Option<u64> {

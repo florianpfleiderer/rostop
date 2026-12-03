@@ -120,18 +120,21 @@ impl RosBackend for DemoBackend {
                     state: Observation::Measured,
                     renewed: false,
                 });
+                let mut publishers =
+                    fake_endpoints("/demo_pub", t.type_name, t.publishers as usize);
+                let mut subscribers =
+                    fake_endpoints("/demo_sub", t.type_name, t.subscribers as usize);
+                if t.name == "/scan" {
+                    publishers[0].node_name = "lidar".into();
+                    publishers[0].qos.reliability = ReliabilityKind::BestEffort;
+                    subscribers[0].node_name = "localization".into();
+                    subscribers[0].qos.reliability = ReliabilityKind::BestEffort;
+                    subscribers[1].node_name = "mapping".into();
+                }
                 out.push(BackendEvent::Endpoints {
                     topic: t.name.into(),
-                    publishers: Some(fake_endpoints(
-                        "/demo_pub",
-                        t.type_name,
-                        t.publishers as usize,
-                    )),
-                    subscribers: Some(fake_endpoints(
-                        "/demo_sub",
-                        t.type_name,
-                        t.subscribers as usize,
-                    )),
+                    publishers: Some(publishers),
+                    subscribers: Some(subscribers),
                 });
             }
             for (name, type_name, state) in [
@@ -472,9 +475,9 @@ mod tests {
                 .map(|f| f.topic.as_str())
                 .collect();
             if (7..12).contains(&second) {
-                assert_eq!(topics, ["/demo/type_conflict", "/demo/heartbeat"]);
+                assert_eq!(topics, ["/demo/type_conflict", "/scan", "/demo/heartbeat"]);
             } else {
-                assert_eq!(topics, ["/demo/type_conflict"]);
+                assert_eq!(topics, ["/demo/type_conflict", "/scan"]);
             }
         }
     }

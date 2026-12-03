@@ -28,6 +28,22 @@ pub struct EndpointInfo {
     pub qos: QosSnapshot,
 }
 
+impl EndpointInfo {
+    pub fn fully_qualified_node_name(&self) -> String {
+        fully_qualified_node_name(&self.node_namespace, &self.node_name)
+    }
+}
+
+pub(crate) fn fully_qualified_node_name(namespace: &str, name: &str) -> String {
+    let namespace = namespace.trim_matches('/');
+    let name = name.trim_matches('/');
+    if namespace.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("/{namespace}/{name}")
+    }
+}
+
 /// Negotiated QoS profile, normalised so the renderer doesn't have to know
 /// DDS sentinel values for "infinite" / "system default".
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,7 +132,8 @@ impl LivelinessKind {
 /// Fold DDS sentinel durations (`MAX` = infinite, `ZERO` = system default) to
 /// `None`. The TUI renders `None` as an em-dash.
 pub fn normalise_duration(d: Duration) -> Option<Duration> {
-    if d == Duration::MAX || d.is_zero() {
+    // rmw/time.h represents infinity as the maximum signed 64-bit nanosecond value.
+    if d == Duration::from_nanos(i64::MAX as u64) || d == Duration::MAX || d.is_zero() {
         None
     } else {
         Some(d)

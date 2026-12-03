@@ -427,3 +427,43 @@ fn radar_shows_type_evidence_and_measurement_coverage_at_80_columns() {
     }
     assert!(!dump.contains("/demo/unmeasured"));
 }
+
+#[test]
+fn radar_shows_unmeasured_qos_evidence_and_clears_it_on_discovery_refresh() {
+    use rostop_cli::backend::Observation;
+    use rostop_core::endpoint::ReliabilityKind;
+    let mut handle = AppHandle::demo();
+    handle.tick(Duration::ZERO);
+    handle.app.radar = Some(Default::default());
+    handle.app.ingest_for_tests(vec![
+        BackendEvent::TopicRemoved("/demo/type_conflict".into()),
+        BackendEvent::Observation {
+            name: "/scan".into(),
+            state: Observation::Unavailable("not measured".into()),
+            renewed: false,
+        },
+    ]);
+    handle.app.paused = true;
+    let dump = render_dump(&mut handle, 80, 16);
+    for text in [
+        "Measurement paused",
+        "ERROR  DDS QoS reliability",
+        "/lidar offers BestEffort",
+        "/mapping requests Reliable",
+        "Offer reliable delivery",
+    ] {
+        assert!(dump.contains(text), "{text} missing\n{dump}");
+    }
+    let (mut publishers, subscribers) = handle.app.endpoints["/scan"].clone();
+    publishers.as_mut().unwrap()[0].qos.reliability = ReliabilityKind::Reliable;
+    handle.app.ingest_for_tests(vec![BackendEvent::Endpoints {
+        topic: "/scan".into(),
+        publishers,
+        subscribers,
+    }]);
+    let dump = render_dump(&mut handle, 80, 16);
+    assert!(
+        dump.contains("No findings in the available evidence"),
+        "{dump}"
+    );
+}

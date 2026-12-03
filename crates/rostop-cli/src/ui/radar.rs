@@ -19,7 +19,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App) {
     ])
     .areas(frame.area());
     let status = if let Some(reason) = &app.backend_health {
-        format!("Graph unavailable (last known types) · {reason}")
+        format!("Graph unavailable (last known endpoints and types) · {reason}")
     } else if app.paused {
         "Measurement paused · showing graph findings".into()
     } else {
@@ -42,7 +42,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App) {
     } else {
         let items = radar.findings.iter().map(|finding| {
             let color = match finding.evidence {
-                Evidence::TypeConflict(_) => Color::Red,
+                Evidence::TypeConflict(_) | Evidence::Qos(_) => Color::Red,
                 Evidence::Silence { .. } => Color::Yellow,
             };
             ListItem::new(Line::from(vec![
@@ -63,6 +63,10 @@ pub(super) fn render(frame: &mut Frame, app: &mut App) {
         let finding = &radar.findings[radar.selected];
         let evidence = match &finding.evidence {
             Evidence::TypeConflict(types) => types.clone(),
+            Evidence::Qos(mismatch) => format!(
+                "{} offers {} · {} requests {}",
+                mismatch.publisher, mismatch.offered, mismatch.subscriber, mismatch.requested
+            ),
             Evidence::Silence { quiet_ns } => format!(
                 "Last sample {:.1}s ago while measuring.",
                 *quiet_ns as f64 / 1e9

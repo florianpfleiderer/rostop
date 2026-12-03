@@ -15,6 +15,7 @@ use ratatui::widgets::TableState;
 use ratatui::Terminal;
 use rostop_core::endpoint::EndpointSets;
 use rostop_core::message::{level_rows, DynamicValue};
+use rostop_core::qos_compatibility::{qos_mismatches, QosMismatch};
 use rostop_core::registry::{SortKey, SortOrder, TopicRegistry};
 use rostop_core::scope::{display_path, numeric_paths, numeric_value, NumericPath, TimeSeries};
 use rostop_core::sparkline::Sparkline;
@@ -129,6 +130,7 @@ pub struct App {
     /// (rendered as "(not available)"). Replaced wholesale on every
     /// `BackendEvent::Endpoints`; cleared when a topic disappears.
     pub endpoints: HashMap<String, EndpointSets>,
+    qos_findings: HashMap<String, Vec<QosMismatch>>,
     /// Full-screen publisher → topic → subscriber mini-map for the selected topic.
     pub node_graph_active: bool,
     /// Topic captured on entry so graph churn cannot silently retarget the view.
@@ -185,6 +187,7 @@ impl App {
             topic_table_state: TableState::default(),
             fullscreen: false,
             endpoints: HashMap::new(),
+            qos_findings: HashMap::new(),
             node_graph_active: false,
             node_graph_topic: None,
             topic_activity: HashMap::new(),
@@ -282,7 +285,14 @@ impl App {
                     publishers,
                     subscribers,
                 } => {
+                    let type_changed = self
+                        .registry
+                        .get(&name)
+                        .is_none_or(|entry| entry.type_name != type_name);
                     self.registry.upsert(&name, &type_name);
+                    if type_changed {
+                        self.refresh_endpoint_qos(&name);
+                    }
                     self.registry.set_endpoints(&name, publishers, subscribers);
                     self.registry.mark_seen(&name, elapsed_ns);
                 }
@@ -353,6 +363,7 @@ impl App {
                     self.hz_sparks.remove(&name);
                     self.bw_sparks.remove(&name);
                     self.endpoints.remove(&name);
+                    self.qos_findings.remove(&name);
                     self.topic_activity.remove(&name);
                     if self.scope.topic.as_deref() == Some(name.as_str()) {
                         self.scope.active = false;
@@ -404,7 +415,9 @@ impl App {
                             subscriber_count.unwrap_or(current_subscribers),
                         );
                     }
-                    self.endpoints.insert(topic, (publishers, subscribers));
+                    self.endpoints
+                        .insert(topic.clone(), (publishers, subscribers));
+                    self.refresh_endpoint_qos(&topic);
                 }
                 BackendEvent::DecodeFailure { .. } => {
                     // Set the sticky hint once; suppress later failures so
@@ -471,11 +484,25 @@ impl App {
         self.selected_name = Some(rows[self.selected].name.clone());
     }
 
+    // Refresh on discovery changes, outside the higher-frequency render loop.
+    fn refresh_endpoint_qos(&mut self, topic: &str) {
+        let Some((entry, sets)) = self.registry.get(topic).zip(self.endpoints.get(topic)) else {
+            return;
+        };
+        let findings = qos_mismatches(sets, &entry.type_name);
+        if findings.is_empty() {
+            self.qos_findings.remove(topic);
+        } else {
+            self.qos_findings.insert(topic.into(), findings);
+        }
+    }
+
     pub(crate) fn refresh_radar(&mut self, now_ns: u64) {
         if let Some(radar) = &mut self.radar {
             radar.refresh(
                 &self.registry,
                 &self.observation,
+                &self.qos_findings,
                 now_ns,
                 self.continuous_since_ns,
                 !self.paused && self.backend_health.is_none(),
@@ -1181,6 +1208,49 @@ mod tests {
         app.resolve_selection(&rows);
         assert_eq!(rows[app.selected].name, "/z");
         assert!(app.fullscreen && app.radar.is_none());
+    }
+
+    #[test]
+    fn radar_selection_follows_the_policy_when_a_topic_has_several_findings() {
+        use crate::radar::Evidence;
+        use rostop_core::endpoint::DurabilityKind;
+        use rostop_core::qos_compatibility::QosPolicy;
+        let mut app = App::new(Box::new(DemoBackend::new()));
+        let events = app.backend.poll(Duration::ZERO);
+        app.ingest(events);
+        let (pubs, mut subs) = app.endpoints["/scan"].clone();
+        subs.as_mut().unwrap()[1].qos.durability = DurabilityKind::TransientLocal;
+        app.ingest(vec![BackendEvent::Endpoints {
+            topic: "/scan".into(),
+            publishers: pubs,
+            subscribers: subs,
+        }]);
+        app.radar = Some(Default::default());
+        app.refresh_radar(0);
+        let radar = app.radar.as_mut().unwrap();
+        radar.selected = radar
+            .findings
+            .iter()
+            .position(|f| {
+                matches!(&f.evidence,
+            Evidence::Qos(m) if m.policy == QosPolicy::Durability)
+            })
+            .unwrap();
+        app.ingest(vec![BackendEvent::TopicRemoved(
+            "/demo/type_conflict".into(),
+        )]);
+        app.refresh_radar(0);
+        let radar = app.radar.as_ref().unwrap();
+        assert!(
+            matches!(&radar.findings[radar.selected].evidence, Evidence::Qos(m) if m.policy == QosPolicy::Durability)
+        );
+        app.inspect_radar_finding();
+        assert_eq!(app.selected_name.as_deref(), Some("/scan"));
+        assert!(app.fullscreen);
+        app.ingest(vec![BackendEvent::TopicRemoved("/scan".into())]);
+        app.radar = Some(Default::default());
+        app.refresh_radar(0);
+        assert!(app.radar.unwrap().findings.is_empty());
     }
 
     #[test]

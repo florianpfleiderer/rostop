@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use rostop_core::qos_compatibility::{QosMismatch, QosPolicy};
 use rostop_core::registry::TopicRegistry;
 
 use crate::backend::Observation;
@@ -9,14 +10,31 @@ use crate::backend::Observation;
 #[derive(Debug)]
 pub(crate) enum Evidence {
     TypeConflict(String),
+    Qos(QosMismatch),
     Silence { quiet_ns: u64 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FindingKind {
+    TypeConflict,
+    Qos(QosPolicy),
+    Silence,
+}
+
 impl Evidence {
-    pub fn label(&self) -> &'static str {
+    fn kind(&self) -> FindingKind {
         match self {
-            Self::TypeConflict(_) => "ERROR  Type conflict",
-            Self::Silence { .. } => "WARN   Silent stream",
+            Self::TypeConflict(_) => FindingKind::TypeConflict,
+            Self::Qos(mismatch) => FindingKind::Qos(mismatch.policy),
+            Self::Silence { .. } => FindingKind::Silence,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::TypeConflict(_) => "ERROR  Type conflict".into(),
+            Self::Qos(mismatch) => format!("ERROR  DDS QoS {}", mismatch.policy.name()),
+            Self::Silence { .. } => "WARN   Silent stream".into(),
         }
     }
 
@@ -25,6 +43,23 @@ impl Evidence {
             Self::TypeConflict(_) => {
                 "Check that endpoints agree on the message type or remap the topic."
             }
+            Self::Qos(mismatch) => match mismatch.policy {
+                QosPolicy::Reliability => {
+                    "Offer reliable delivery or configure the subscriber to accept best effort."
+                }
+                QosPolicy::Durability => {
+                    "Offer transient local durability or request volatile durability."
+                }
+                QosPolicy::Liveliness => {
+                    "Offer manual-by-topic liveliness or request automatic liveliness."
+                }
+                QosPolicy::Deadline => {
+                    "Shorten the offered deadline or increase the subscriber's requested deadline."
+                }
+                QosPolicy::LeaseDuration => {
+                    "Shorten the offered lease or increase the subscriber's requested lease."
+                }
+            },
             Self::Silence { .. } => {
                 "Check whether the publisher is running and expected to send periodically."
             }
@@ -50,6 +85,7 @@ impl Radar {
         &mut self,
         registry: &TopicRegistry,
         observations: &HashMap<String, Observation>,
+        qos_findings: &HashMap<String, Vec<QosMismatch>>,
         now_ns: u64,
         since_ns: u64,
         traffic_available: bool,
@@ -57,7 +93,7 @@ impl Radar {
         let previous = self
             .findings
             .get(self.selected)
-            .map(|finding| finding.topic.clone());
+            .map(|finding| (finding.topic.clone(), finding.evidence.kind()));
         self.findings.clear();
         self.measured = 0;
         for (topic, state) in observations {
@@ -80,16 +116,28 @@ impl Radar {
                 evidence,
             });
         }
+        for (topic, mismatches) in qos_findings {
+            self.findings
+                .extend(mismatches.iter().map(|mismatch| Finding {
+                    topic: topic.clone(),
+                    evidence: Evidence::Qos(mismatch.clone()),
+                }));
+        }
         self.findings.sort_unstable_by(|a, b| {
             let is_warning = |f: &Finding| matches!(f.evidence, Evidence::Silence { .. });
             is_warning(a)
                 .cmp(&is_warning(b))
                 .then_with(|| a.topic.cmp(&b.topic))
+                .then_with(|| a.evidence.kind().cmp(&b.evidence.kind()))
         });
         self.selected = self
             .findings
             .iter()
-            .position(|f| Some(&f.topic) == previous.as_ref())
+            .position(|f| {
+                previous
+                    .as_ref()
+                    .is_some_and(|(topic, kind)| f.topic == *topic && f.evidence.kind() == *kind)
+            })
             .unwrap_or(self.selected.min(self.findings.len().saturating_sub(1)));
     }
 

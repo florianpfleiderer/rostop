@@ -199,11 +199,13 @@ The inspector pane only ever shows one level of the message tree at a time, so e
 
 ### Health Radar
 
-Press `H` to see conflicting advertised types and previously active streams that have gone silent. Select a finding to read its evidence and a suggested check. The header shows how many discovered topics rostop is measuring. In live mode, use `--all-topics` for graph-wide traffic measurements.
+Press `H` to see conflicting advertised types, endpoint QoS mismatches and previously active streams that have gone silent. Select a finding to read its evidence and a suggested check. The header shows how many discovered topics rostop is measuring. In live mode, use `--all-topics` for graph-wide traffic measurements.
+
+QoS findings compare what a publisher offers with what a subscriber requests under DDS matching rules. The radar shows one affected pair per policy and topic, using advertised reliability, durability, liveliness, and explicit finite deadline and lease durations. Unknown settings stay out of the comparison. These graph findings are available while traffic measurement is paused or limited to another topic.
 
 Silence requires three arrivals during uninterrupted measurement. A stream is flagged after five seconds or five times the larger of its last two arrival gaps, whichever is longer. Receiving a sample clears the warning. Pausing, losing graph visibility or replacing a subscription requires fresh timing evidence.
 
-Try `rostop --demo` and press `H`. The two types on `/demo/type_conflict` appear immediately. After about seven seconds, `/demo/heartbeat` also appears, then clears when its next burst arrives at twelve seconds. The discovered `/demo/unmeasured` topic stays outside the silence ranking.
+Try `rostop --demo` and press `H`. The two types on `/demo/type_conflict` appear immediately. Select `/scan` to see why the best-effort lidar publisher cannot match the reliable mapping subscriber under DDS. After about seven seconds, `/demo/heartbeat` also appears, then clears when its next burst arrives at twelve seconds. The discovered `/demo/unmeasured` topic stays outside the silence ranking.
 
 ## Architecture
 

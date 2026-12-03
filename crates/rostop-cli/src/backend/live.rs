@@ -962,6 +962,47 @@ mod tests {
     }
 
     #[test]
+    fn radar_identifies_a_live_unmeasured_endpoint_pair_with_incompatible_qos() {
+        use crate::app::App;
+        use crate::radar::{Evidence, Radar};
+        use rostop_core::qos_compatibility::QosPolicy;
+
+        let topic = "/rostop_test_radar_qos";
+        let ctx = r2r::Context::create().unwrap();
+        let mut source = r2r::Node::create(ctx.clone(), "lidar", "/radar_test").unwrap();
+        let mut sink = r2r::Node::create(ctx, "mapper", "/radar_test").unwrap();
+        let _publisher = source
+            .create_publisher::<r2r::std_msgs::msg::String>(
+                topic,
+                r2r::QosProfile::default().best_effort(),
+            )
+            .unwrap();
+        let _subscriber = sink
+            .subscribe::<r2r::std_msgs::msg::String>(topic, r2r::QosProfile::default().reliable())
+            .unwrap();
+        let mut app = App::new(Box::new(LiveBackend::new().unwrap()));
+        app.radar = Some(Radar::default());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let events = app.backend.poll(Duration::from_millis(100));
+            app.ingest_for_tests(events);
+            app.refresh_radar(app.elapsed_ns());
+            if app.radar.as_ref().unwrap().findings.iter().any(|f| {
+                f.topic == topic
+                    && matches!(&f.evidence, Evidence::Qos(m) if m.policy == QosPolicy::Reliability
+                    && m.publisher == "/radar_test/lidar" && m.subscriber == "/radar_test/mapper")
+            }) {
+                assert!(matches!(
+                    app.observation.get(topic),
+                    Some(Observation::Unavailable(_))
+                ));
+                return;
+            }
+        }
+        panic!("no reliability mismatch found for the discovered pair on {topic}");
+    }
+
+    #[test]
     fn graph_poll_emits_topic_event_for_a_live_publisher() {
         let _pub = spawn_publisher("/rostop_test_graph", "std_msgs/msg/String", "{data: 'hi'}");
         let mut backend = LiveBackend::new().expect("LiveBackend new");

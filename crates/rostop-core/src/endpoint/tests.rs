@@ -7,6 +7,10 @@ fn duration_sentinels_normalise_to_none() {
     // Duration::ZERO depending on the field. The normaliser collapses both
     // to None so the renderer doesn't have to know DDS magic numbers.
     assert_eq!(normalise_duration(Duration::MAX), None);
+    assert_eq!(
+        normalise_duration(Duration::from_nanos(i64::MAX as u64)),
+        None
+    );
     assert_eq!(normalise_duration(Duration::ZERO), None);
     assert_eq!(
         normalise_duration(Duration::from_millis(100)),
@@ -100,5 +104,91 @@ fn sample_endpoint(node: &str, ns: &str) -> EndpointInfo {
             liveliness: LivelinessKind::Automatic,
             liveliness_lease: None,
         },
+    }
+}
+
+#[test]
+fn qos_findings_report_only_the_incompatible_direction_for_each_policy() {
+    use crate::qos_compatibility::{qos_mismatches, QosPolicy::*};
+    let mut weak = sample_endpoint("source", "/sensors");
+    weak.qos.reliability = ReliabilityKind::BestEffort;
+    weak.qos.deadline = Some(Duration::from_secs(2));
+    weak.qos.liveliness_lease = Some(Duration::from_secs(5));
+    let mut strong = sample_endpoint("sink", "/nav");
+    strong.qos.durability = DurabilityKind::TransientLocal;
+    strong.qos.liveliness = LivelinessKind::ManualByTopic;
+    strong.qos.deadline = Some(Duration::from_millis(100));
+    strong.qos.liveliness_lease = Some(Duration::from_secs(1));
+    let pairs = |a: &EndpointInfo, b: &EndpointInfo| {
+        qos_mismatches(
+            &(Some(vec![a.clone()]), Some(vec![b.clone()])),
+            &a.topic_type,
+        )
+    };
+    let found = pairs(&weak, &strong);
+    let evidence: Vec<_> = found
+        .iter()
+        .map(|f| {
+            assert_eq!(
+                (&*f.publisher, &*f.subscriber),
+                ("/sensors/source", "/nav/sink")
+            );
+            (f.policy, f.offered.as_str(), f.requested.as_str())
+        })
+        .collect();
+    assert_eq!(
+        evidence,
+        [
+            (Reliability, "BestEffort", "Reliable"),
+            (Durability, "Volatile", "TransientLocal"),
+            (Liveliness, "Automatic", "ManualByTopic"),
+            (Deadline, "2s", "100ms"),
+            (LeaseDuration, "5s", "1s"),
+        ]
+    );
+    assert!(pairs(&strong, &weak).is_empty());
+    assert!(pairs(&strong, &strong).is_empty());
+    weak.qos.reliability = ReliabilityKind::Unknown;
+    weak.qos.durability = DurabilityKind::Unknown;
+    weak.qos.liveliness = LivelinessKind::Unknown;
+    weak.qos.deadline = None;
+    weak.qos.liveliness_lease = None;
+    assert!(pairs(&weak, &strong).is_empty());
+    assert!(pairs(&strong, &weak).is_empty());
+}
+
+#[test]
+fn qos_findings_bound_witnesses_and_exclude_missing_or_unrelated_endpoints() {
+    use crate::qos_compatibility::qos_mismatches;
+    let reliable = sample_endpoint("map", "/");
+    let ty = &reliable.topic_type;
+    let mut weak = sample_endpoint("sensor", "/");
+    weak.qos.reliability = ReliabilityKind::BestEffort;
+    let mut wrong_type = weak.clone();
+    wrong_type.topic_type = "std_msgs/msg/Bool".into();
+    for pubs in [
+        None,
+        Some(vec![]),
+        Some(vec![wrong_type.clone(), reliable.clone()]),
+    ] {
+        assert!(qos_mismatches(&(pubs, Some(vec![reliable.clone()])), ty).is_empty());
+    }
+    for subs in [None, Some(vec![]), Some(vec![wrong_type])] {
+        assert!(qos_mismatches(&(Some(vec![weak.clone()]), subs), ty).is_empty());
+    }
+    let mut publishers = vec![weak.clone(); 1024];
+    publishers.push(reliable.clone());
+    publishers[993].node_name = "first_sensor".into();
+    let mut subscribers = vec![reliable.clone(); 1024];
+    subscribers[777].node_name = "first_map".into();
+    for _ in 0..2 {
+        let found = qos_mismatches(&(Some(publishers.clone()), Some(subscribers.clone())), ty);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (&*found[0].publisher, &*found[0].subscriber),
+            ("/first_sensor", "/first_map")
+        );
+        publishers.reverse();
+        subscribers.reverse();
     }
 }

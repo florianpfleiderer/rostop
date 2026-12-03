@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::endpoint::{EndpointInfo, EndpointSets};
+use crate::endpoint::{fully_qualified_node_name, EndpointInfo, EndpointSets};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphNode {
@@ -13,7 +13,7 @@ pub struct GraphNode {
 
 impl GraphNode {
     pub fn fully_qualified_name(&self) -> String {
-        fully_qualified_name(&self.namespace, &self.name)
+        fully_qualified_node_name(&self.namespace, &self.name)
     }
 }
 
@@ -78,18 +78,6 @@ fn normalize_namespace(namespace: &str) -> String {
         "/".into()
     } else {
         format!("/{trimmed}")
-    }
-}
-
-fn fully_qualified_name(namespace: &str, name: &str) -> String {
-    if namespace == "/" {
-        format!("/{}", name.trim_matches('/'))
-    } else {
-        format!(
-            "{}/{}",
-            namespace.trim_end_matches('/'),
-            name.trim_matches('/')
-        )
     }
 }
 

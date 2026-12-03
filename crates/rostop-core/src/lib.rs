@@ -7,6 +7,7 @@
 pub mod endpoint;
 pub mod message;
 pub mod node_graph;
+pub mod qos_compatibility;
 pub mod registry;
 pub mod scope;
 pub mod sparkline;

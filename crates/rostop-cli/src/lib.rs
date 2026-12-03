@@ -9,6 +9,7 @@ pub mod backend;
 pub mod domain;
 #[cfg(feature = "live")]
 pub mod domain_scan;
+pub mod radar;
 pub mod ui;
 
 pub mod test_support {

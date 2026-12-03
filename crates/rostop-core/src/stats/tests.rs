@@ -87,3 +87,32 @@ fn hz_reflects_samples_in_window() {
     let hz = stats.hz(ns(0.9));
     assert!((hz - 10.0).abs() < 1e-6, "expected ~10 Hz, got {hz}");
 }
+
+#[test]
+fn silence_uses_recent_cadence_across_eviction_and_batch_boundaries() {
+    let mut stats = TopicStats::new(ns(1.0));
+    stats.record(ns(0.0), 8);
+    let mut batch = TopicStats::new(ns(1.0));
+    batch.record(ns(2.0), 8);
+    batch.record(ns(5.0), 8);
+    stats.append(batch);
+    assert_eq!(stats.silence_ns(ns(19.9), 0), None);
+    assert_eq!(stats.silence_ns(ns(20.0), 0), Some(ns(15.0)));
+    assert_eq!(stats.silence_ns(ns(20.0), ns(1.0)), None);
+    stats.record(ns(20.0), 8);
+    assert_eq!(stats.silence_ns(ns(20.0), 0), None);
+}
+
+#[test]
+fn silence_requires_three_distinct_arrivals_and_at_least_five_seconds() {
+    let mut stats = TopicStats::new(ns(1.0));
+    for t in [0.0, 0.1, 0.1] {
+        stats.record(ns(t), 8);
+        assert_eq!(stats.silence_ns(ns(100.0), 0), None);
+    }
+    for t in [0.2, 0.3] {
+        stats.record(ns(t), 8);
+    }
+    assert_eq!(stats.silence_ns(ns(5.29), 0), None);
+    assert_eq!(stats.silence_ns(ns(5.3), 0), Some(ns(5.0)));
+}

@@ -19,7 +19,8 @@ use rostop_core::registry::{SortKey, SortOrder, TopicRegistry};
 use rostop_core::scope::{display_path, numeric_paths, numeric_value, NumericPath, TimeSeries};
 use rostop_core::sparkline::Sparkline;
 
-use crate::backend::{BackendEvent, RosBackend};
+use crate::backend::{BackendEvent, Observation, RosBackend};
+use crate::radar::Radar;
 use crate::ui;
 
 #[derive(Default)]
@@ -80,7 +81,9 @@ pub struct TopicActivity {
 pub struct App {
     pub all_topics: bool,
     pub backend_health: Option<String>,
-    pub observation: HashMap<String, (String, bool)>,
+    pub observation: HashMap<String, Observation>,
+    pub radar: Option<Radar>,
+    pub(crate) continuous_since_ns: u64,
     pub preview_drops: HashMap<String, u64>,
     pub backend: Box<dyn RosBackend>,
     pub registry: TopicRegistry,
@@ -159,6 +162,8 @@ impl App {
             all_topics: false,
             backend_health: None,
             observation: HashMap::new(),
+            radar: None,
+            continuous_since_ns: 0,
             preview_drops: HashMap::new(),
             backend,
             registry: TopicRegistry::new(),
@@ -281,13 +286,18 @@ impl App {
                     self.registry.set_endpoints(&name, publishers, subscribers);
                     self.registry.mark_seen(&name, elapsed_ns);
                 }
-                BackendEvent::Health(message) => self.backend_health = message,
+                BackendEvent::Health(message) => {
+                    if self.backend_health.is_some() && message.is_none() {
+                        self.continuous_since_ns = elapsed_ns;
+                    }
+                    self.backend_health = message;
+                }
                 BackendEvent::Observation {
                     name,
-                    status,
-                    measured,
+                    state,
+                    renewed,
                 } => {
-                    if !measured {
+                    if renewed || state != Observation::Measured {
                         self.topic_activity.remove(&name);
                         self.last_message.remove(&name);
                         self.hz_sparks.remove(&name);
@@ -297,7 +307,7 @@ impl App {
                             entry.stats = rostop_core::stats::TopicStats::new(1_000_000_000);
                         }
                     }
-                    self.observation.insert(name, (status, measured));
+                    self.observation.insert(name, state);
                 }
                 BackendEvent::Measurement {
                     name,
@@ -459,6 +469,38 @@ impl App {
         let new = (self.selected as i32 + delta).rem_euclid(max as i32);
         self.selected = new as usize;
         self.selected_name = Some(rows[self.selected].name.clone());
+    }
+
+    pub(crate) fn refresh_radar(&mut self, now_ns: u64) {
+        if let Some(radar) = &mut self.radar {
+            radar.refresh(
+                &self.registry,
+                &self.observation,
+                now_ns,
+                self.continuous_since_ns,
+                !self.paused && self.backend_health.is_none(),
+            );
+        }
+    }
+
+    fn inspect_radar_finding(&mut self) {
+        let Some(radar) = self.radar.as_ref() else {
+            return;
+        };
+        let Some(finding) = radar.findings.get(radar.selected) else {
+            return;
+        };
+        self.selected_name = Some(finding.topic.clone());
+        self.focus = Focus::Topics;
+        self.fullscreen = true;
+        self.radar = None;
+    }
+
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        if !self.paused {
+            self.continuous_since_ns = self.elapsed_ns();
+        }
     }
 
     fn cycle_sort(&mut self) {
@@ -682,6 +724,20 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
+                if let Some(radar) = &mut app.radar {
+                    match (key.code, key.modifiers) {
+                        (KeyCode::Char('q'), _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                            break
+                        }
+                        (KeyCode::Esc | KeyCode::Char('H'), _) => app.radar = None,
+                        (KeyCode::Down | KeyCode::Char('j'), _) => radar.move_by(1),
+                        (KeyCode::Up | KeyCode::Char('k'), _) => radar.move_by(-1),
+                        (KeyCode::Enter, _) => app.inspect_radar_finding(),
+                        (KeyCode::Char('p'), _) => app.toggle_pause(),
+                        _ => {}
+                    }
+                    continue;
+                }
                 if app.domain_scan_view.active {
                     match (key.code, key.modifiers) {
                         (KeyCode::Char('q'), _) => break,
@@ -711,7 +767,7 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
                                 app.enter_scope(&topic);
                             }
                         }
-                        (KeyCode::Char('p'), _) => app.paused = !app.paused,
+                        (KeyCode::Char('p'), _) => app.toggle_pause(),
                         _ => {}
                     }
                     continue;
@@ -736,7 +792,7 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
                             app.toggle_scope_y_lock();
                         }
                         (KeyCode::Char('p'), _) if app.scope.active => {
-                            app.paused = !app.paused;
+                            app.toggle_pause();
                         }
                         (_, _) if app.scope.active => {}
                         (KeyCode::Char('g'), _) => {
@@ -771,7 +827,7 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
                                 app.drill_out();
                             }
                         }
-                        (KeyCode::Char('p'), _) => app.paused = !app.paused,
+                        (KeyCode::Char('p'), _) => app.toggle_pause(),
                         _ => {}
                     }
                     continue;
@@ -836,7 +892,8 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
                     }
                     // Global keys (work regardless of focus).
                     (KeyCode::Char('s'), _, _) => app.cycle_sort(),
-                    (KeyCode::Char('p'), _, _) => app.paused = !app.paused,
+                    (KeyCode::Char('p'), _, _) => app.toggle_pause(),
+                    (KeyCode::Char('H'), _, _) => app.radar = Some(Radar::default()),
                     (KeyCode::Char('D'), _, _) => app.start_domain_scan(),
                     _ => {}
                 }
@@ -1054,6 +1111,76 @@ mod tests {
         let entry = app.registry.get("/parameter_events").unwrap();
         assert_eq!(entry.publishers, 0);
         assert_eq!(entry.subscribers, 2);
+    }
+
+    #[test]
+    fn radar_requires_fresh_evidence_after_an_observation_interruption() {
+        let mut app = App::new(Box::new(DemoBackend::new()));
+        app.start -= Duration::from_secs(10);
+        let observation = |state, renewed| BackendEvent::Observation {
+            name: "/stream".into(),
+            state,
+            renewed,
+        };
+        app.ingest(vec![
+            empty_topic_event("/stream"),
+            observation(Observation::Measured, false),
+        ]);
+        let mut stats = rostop_core::stats::TopicStats::new(1_000_000_000);
+        for at in [0, 100_000_000, 200_000_000] {
+            stats.record(at, 4);
+        }
+        let measurement = BackendEvent::Measurement {
+            name: "/stream".into(),
+            stats,
+            sequence: 3,
+            drops: 0,
+            preview: None,
+            decode_failed: false,
+        };
+        app.ingest(vec![measurement.clone()]);
+        app.radar = Some(Default::default());
+        let count = |app: &mut App| {
+            app.refresh_radar(app.elapsed_ns());
+            app.radar.as_ref().unwrap().findings.len()
+        };
+        assert_eq!(count(&mut app), 1);
+        app.ingest(vec![observation(Observation::Measured, true)]);
+        assert_eq!(count(&mut app), 0);
+        app.ingest(vec![measurement]);
+        assert_eq!(count(&mut app), 1);
+        app.toggle_pause();
+        assert_eq!(count(&mut app), 0);
+        app.toggle_pause();
+        assert_eq!(count(&mut app), 0);
+    }
+
+    #[test]
+    fn radar_browsing_preserves_interest_and_enter_follows_the_topic_through_sorting() {
+        let mut app = App::new(Box::new(DemoBackend::new()));
+        app.selected_name = Some("/original".into());
+        app.radar = Some(Default::default());
+        let conflict = |name: &str| BackendEvent::Observation {
+            name: name.into(),
+            state: Observation::TypeConflict("two types".into()),
+            renewed: false,
+        };
+        app.ingest(vec![
+            empty_topic_event("/original"),
+            empty_topic_event("/z"),
+            conflict("/z"),
+        ]);
+        app.refresh_radar(0);
+        // A new higher-ranked row must not retarget the highlighted finding.
+        app.ingest(vec![empty_topic_event("/a"), conflict("/a")]);
+        app.refresh_radar(0);
+        assert_eq!(app.selected_name.as_deref(), Some("/original"));
+        assert_eq!(app.radar.as_ref().unwrap().selected, 1);
+        app.inspect_radar_finding();
+        let rows = ui::rows::build_rows(&app.registry, SortKey::Name, SortOrder::Ascending, 0);
+        app.resolve_selection(&rows);
+        assert_eq!(rows[app.selected].name, "/z");
+        assert!(app.fullscreen && app.radar.is_none());
     }
 
     #[test]

@@ -39,6 +39,10 @@ fn inspector_empty_state(idle_secs: u64, publishers: u32, subscribers: u32) -> S
 
 pub fn render(f: &mut Frame, app: &mut App, rows: &[TopicTableRow]) {
     let area = f.area();
+    if app.radar.is_some() {
+        super::radar::render(f, app);
+        return;
+    }
     if app.node_graph_active {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -874,7 +878,7 @@ fn endpoint_counts(app: &App, row: &TopicTableRow) -> String {
 fn unmeasured<'a>(app: &'a App, name: &str) -> Option<&'a str> {
     app.observation
         .get(name)
-        .and_then(|(status, measured)| (!measured).then_some(status.as_str()))
+        .and_then(crate::backend::Observation::unavailable_reason)
 }
 
 fn render_fullscreen_metrics(f: &mut Frame, area: Rect, app: &App, row: &TopicTableRow) {
@@ -1277,7 +1281,7 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
     } else {
         match app.focus {
             Focus::Topics => {
-                "j/k:move  l:inspect  f:focus  g:graph  w:waveform  D:domains  s:sort  p:pause  q:quit"
+                "j/k:move  H:radar  l:inspect  f:focus  g:graph  w:waveform  D:domains  s:sort  p:pause  q:quit"
             }
             Focus::Inspector => "j/k:move  l:drill-in  h:drill-out/back  p:pause  q:quit",
         }
